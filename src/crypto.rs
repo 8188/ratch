@@ -59,14 +59,15 @@ pub fn decrypt_password(ciphertext: &str) -> Result<String, String> {
         return Ok(String::new());
     }
 
-    // Base64 解码
-    let decoded = general_purpose::STANDARD
-        .decode(ciphertext)
-        .map_err(|e| format!("Base64解码失败: {}", e))?;
+    // Base64 解码，如果不成功，假设这是明文密码（兼容手动修改文件的场景）
+    let decoded = match general_purpose::STANDARD.decode(ciphertext) {
+        Ok(data) => data,
+        Err(_) => return Ok(ciphertext.to_string()),
+    };
 
     // 检查长度（至少需要12字节nonce + 16字节tag）
     if decoded.len() < 28 {
-        return Err("加密数据格式错误".to_string());
+        return Ok(ciphertext.to_string());
     }
 
     // 分离 nonce 和密文
@@ -77,12 +78,16 @@ pub fn decrypt_password(ciphertext: &str) -> Result<String, String> {
     let key = get_encryption_key();
     let cipher = Aes256Gcm::new(&key.into());
 
-    // 解密数据
-    let plaintext = cipher
-        .decrypt(nonce, encrypted_data)
-        .map_err(|e| format!("解密失败: {}", e))?;
+    // 解密数据，由于解密失败可能说明这不是当前密钥加密的内容，也原样返回
+    let plaintext = match cipher.decrypt(nonce, encrypted_data) {
+        Ok(data) => data,
+        Err(_) => return Ok(ciphertext.to_string()),
+    };
 
-    String::from_utf8(plaintext).map_err(|e| format!("UTF-8转换失败: {}", e))
+    match String::from_utf8(plaintext) {
+        Ok(s) => Ok(s),
+        Err(_) => Ok(ciphertext.to_string()),
+    }
 }
 
 /// 生成随机 nonce (12字节)

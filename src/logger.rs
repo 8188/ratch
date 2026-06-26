@@ -1,4 +1,4 @@
-use crate::models::{LogLevel, OperationLog};
+use crate::models::{LogLevel, OperationLog, SystemSettings};
 use crate::storage;
 use std::sync::{Arc, Mutex};
 use std::fs::OpenOptions;
@@ -9,6 +9,7 @@ use std::path::PathBuf;
 pub struct Logger {
     logs: Arc<Mutex<Vec<OperationLog>>>,
     log_file_path: Option<PathBuf>,
+    settings: Option<Arc<Mutex<SystemSettings>>>,
 }
 
 impl Logger {
@@ -21,14 +22,30 @@ impl Logger {
         Self {
             logs: Arc::new(Mutex::new(Vec::new())),
             log_file_path,
+            settings: None,
         }
+    }
+
+    /// 设置系统配置引用（用于日志轮转参数）
+    pub fn set_settings(&mut self, settings: Arc<Mutex<SystemSettings>>) {
+        self.settings = Some(settings);
     }
 
     /// 添加日志
     pub fn add_log(&self, device_name: String, operation: String, result: String, level: LogLevel) {
-        use crate::constants::{DEFAULT_LOG_MAX_FILE_SIZE, DEFAULT_LOG_MAX_FILES};
         let log = OperationLog::new(device_name, operation, result, level);
         let log_str = log.format();
+        
+        // 从用户配置中读取轮转参数（若未设置则使用默认值）
+        let (max_size, max_files) = if let Some(ref settings) = self.settings {
+            if let Ok(s) = settings.lock() {
+                (s.log_max_file_size, s.log_max_files)
+            } else {
+                (crate::constants::DEFAULT_LOG_MAX_FILE_SIZE, crate::constants::DEFAULT_LOG_MAX_FILES)
+            }
+        } else {
+            (crate::constants::DEFAULT_LOG_MAX_FILE_SIZE, crate::constants::DEFAULT_LOG_MAX_FILES)
+        };
         
         // 先写入文件（不需要锁）
         if let Some(ref log_path) = self.log_file_path {
@@ -40,7 +57,7 @@ impl Logger {
                 let _ = writeln!(file, "{}", log_str);
             }
             // 日志轮转：根据配置进行滚动
-            let _ = Self::rotate_logs(log_path, DEFAULT_LOG_MAX_FILE_SIZE, DEFAULT_LOG_MAX_FILES);
+            let _ = Self::rotate_logs(log_path, max_size, max_files);
         }
         
         // 然后快速添加到内存（缩短锁持有时间）
@@ -78,6 +95,24 @@ impl Logger {
                 .join("\n")
         } else {
             String::new()
+        }
+    }
+
+    /// 获取从指定索引开始的新日志文本（增量追加）
+    pub fn get_new_logs(&self, from_index: usize) -> (String, usize) {
+        if let Ok(logs) = self.logs.lock() {
+            let total = logs.len();
+            if from_index >= total {
+                return (String::new(), total);
+            }
+            let text = logs[from_index..]
+                .iter()
+                .map(|log| log.format())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (text, total)
+        } else {
+            (String::new(), from_index)
         }
     }
 

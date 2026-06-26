@@ -64,8 +64,15 @@ export global AppState {
     // 所有日志文本（未筛选）
     in-out property <string> all-log-text: "";
 
+    // 日志滚动位置（设为大值自动滚动到底部）
+    in-out property <length> scroll-position: 0px;
+
     // 设备筛选列表
     in-out property <[string]> device-filter-list: ["全部设备"];
+
+    // 密码修改反馈信息
+    in-out property <string> password-message: "";
+    in-out property <bool> password-message-success: false;
 
     // 错误提示信息
     in-out property <string> error-message: "";
@@ -73,8 +80,8 @@ export global AppState {
     // 选中的文件路径
     in-out property <string> selected-file-path: "";
 
-    // 远程路径
-    in-out property <string> remote-path: "/tmp/";
+    // 远程路径（启动时由 Rust 从设置加载覆盖）
+    in-out property <string> remote-path: "";
 
     // 命令文本
     in-out property <string> command-text: "";
@@ -95,7 +102,7 @@ export global AppState {
     in-out property <int> ssh-timeout: 10;
     in-out property <int> auto-refresh-interval: 5;
     in-out property <int> history-max-points: 20;  // 统一的历史数据点数
-    in-out property <string> default-remote-path: "/tmp/";
+    in-out property <string> default-remote-path: "";
     in-out property <int> log-max-file-size: 10;  // MB
     in-out property <int> log-max-files: 10;
     in-out property <int> operation-reset-delay-secs: 2;
@@ -106,6 +113,21 @@ export global AppState {
     in-out property <MonitorInfo> monitor-info;
     in-out property <bool> is-monitoring: false;
 
+    // 当前选项卡索引（0=设备管理, 1=设备监控, 2=系统设置）
+    in-out property <int> current-tab: 0;
+
+    // 确认弹窗
+    in-out property <bool> confirm-visible: false;
+    in-out property <string> confirm-title: "";
+    in-out property <string> confirm-message: "";
+    in-out property <string> confirm-action-type: "";
+
+    // 全屏日志
+    in-out property <bool> log-fullscreen: false;
+
+    // 排序选项
+    in-out property <[string]> sort-options: ["名称", "IP", "状态"];
+
     // 回调函数 - 登录
     callback login(string, string);
     callback logout();
@@ -114,17 +136,31 @@ export global AppState {
     callback add-device();
     callback delete-device(int);
     callback save-device-changes(string, string, string, int, string, string);
-    callback test-connection(int);
+    callback test-connection(int, string, float, string, string);
     callback refresh-status();
 
-    callback batch-start();
-    callback batch-stop();
+    callback batch-restart();
     callback batch-sync-time();
     callback select-file();
     callback batch-upload();
     callback batch-download();
     callback batch-delete();
     callback batch-execute-command();
+
+    // 确认弹窗
+    callback show-confirm(string, string, string);  // title, message, action-type
+    callback confirm-action();
+    callback cancel-confirm();
+
+    // 导入导出
+    callback export-devices();
+    callback import-devices();
+
+    // 排序
+    callback sort-devices(string);
+
+    // 全屏日志
+    callback toggle-fullscreen-log();
 
     callback toggle-device-selection(int);
     callback select-all-devices();
@@ -175,8 +211,8 @@ component LoginPage inherits Rectangle {
     // 动画粒子和连线效果
     property <duration> animation-time: animation-tick();
     
-    // 粒子背景 - 更多粒子，更慢的移动
-    for i in 50 : Particle {
+    // 粒子背景 - 减少粒子数量降低GPU负载
+    for i in 30 : Particle {
         property <float> base-x: mod(i * 127.3, 1100);
         property <float> base-y: mod(i * 73.7, 700);
         property <float> speed-x: 0.3 + mod(i * 0.17, 0.4);
@@ -191,17 +227,16 @@ component LoginPage inherits Rectangle {
         opacity-val: 0.3 + 0.2 * mod(i, 5) / 5;
     }
     
-    // 连线效果 - 使用矩形模拟线条（简化版）
-    for i in 25 : Rectangle {
-        property <float> idx1: mod(i * 2, 50);
-        property <float> idx2: mod(i * 2 + 1, 50);
+    // 连线效果 - 使用矩形模拟线条（简化版，减少数量）
+    for i in 15 : Rectangle {
+        property <float> idx1: mod(i * 2, 30);
+        property <float> idx2: mod(i * 2 + 1, 30);
         property <float> tick: animation-time / 1ms;
         
         property <float> x1-base: mod(idx1 * 127.3, 1100);
         property <float> y1-base: mod(idx1 * 73.7, 700);
         property <float> x2-base: mod(idx2 * 127.3, 1100);
         property <float> y2-base: mod(idx2 * 73.7, 700);
-        
         property <float> speed-x1: 0.3 + mod(idx1 * 0.17, 0.4);
         property <float> speed-y1: 0.2 + mod(idx1 * 0.13, 0.3);
         property <float> speed-x2: 0.3 + mod(idx2 * 0.17, 0.4);
@@ -313,6 +348,70 @@ component LoginPage inherits Rectangle {
     }
 }
 
+// 确认弹窗组件
+component ConfirmDialog inherits Rectangle {
+    in property <bool> dialog-visible;
+    in property <string> dialog-title;
+    in property <string> dialog-message;
+    callback confirmed();
+    callback cancelled();
+
+    visible: self.dialog-visible;
+    background: #00000060;
+
+    HorizontalLayout {
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 380px;
+                height: 180px;
+                background: white;
+                border-radius: 12px;
+                drop-shadow-blur: 20px;
+                drop-shadow-color: #00000030;
+
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 16px;
+
+                    Text {
+                        text: root.dialog-title;
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: #d32f2f;
+                    }
+
+                    Text {
+                        text: root.dialog-message;
+                        font-size: 13px;
+                        color: #555;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle {} // spacer
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: end;
+
+                        Button {
+                            text: "取消";
+                            clicked => { root.cancelled(); }
+                        }
+
+                        Button {
+                            text: "确认";
+                            primary: true;
+                            clicked => { root.confirmed(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // 设备列表项组件
 component PLCListItem inherits Rectangle {
     in property <PLCDevice> device;
@@ -322,7 +421,8 @@ component PLCListItem inherits Rectangle {
     
     height: 70px;
     background: is-current ? #e3f2fd : (touch.has-hover ? #f5f5f5 : transparent);
-    border-radius: 4px;
+    border-radius: 6px;
+    animate background { duration: 150ms; }
     
     touch := TouchArea {
         clicked => {
@@ -342,14 +442,42 @@ component PLCListItem inherits Rectangle {
             }
         }
         
-        // 状态指示器
-        Rectangle {
-            width: 12px;
-            height: 12px;
-            border-radius: 6px;
-            background: device.status == 1 ? #00FF00 : 
-                       device.status == 2 ? #FFA500 :
-                       device.status == 3 ? #FF0000 : #808080;
+        // 状态指示器（增强版：大圆点 + 脉冲动画 + 文字标签）
+        VerticalLayout {
+            width: 50px;
+            alignment: center;
+            spacing: 2px;
+            
+            // 脉冲圆点
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    property <float> pulse-tick: animation-tick() / 1ms;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 8px;
+                    background: device.status == 1 ? #4caf50 : 
+                               device.status == 2 ? #ff9800 :
+                               device.status == 3 ? #f44336 : #9e9e9e;
+                    opacity: (device.status == 1 || device.status == 2) 
+                        ? 0.7 + 0.3 * abs(sin(pulse-tick / 800 * 360deg))
+                        : 1.0;
+                    animate opacity { duration: 200ms; }
+                }
+            }
+            
+            // 状态文字
+            Text {
+                text: device.status == 1 ? "运行" : 
+                      device.status == 2 ? "停止" : 
+                      device.status == 3 ? "离线" : "未知";
+                font-size: 9px;
+                color: device.status == 1 ? #4caf50 : 
+                       device.status == 2 ? #ff9800 : 
+                       device.status == 3 ? #f44336 : #9e9e9e;
+                horizontal-alignment: center;
+                animate color { duration: 300ms; }
+            }
         }
         
         // 设备信息
@@ -373,7 +501,7 @@ export component App inherits Window {
     title: "PLC批量管理系统";
     icon: @image-url("../icon.png");
     preferred-width: 1100px;
-    preferred-height: 700px;
+    preferred-height: 780px;
     no-frame: true;  // 无边框窗口
 
     // 显示登录页面或主界面
@@ -384,6 +512,9 @@ export component App inherits Window {
         Rectangle {
             height: 50px;
             background: #1976d2;
+            drop-shadow-blur: 8px;
+            drop-shadow-color: #00000030;
+            drop-shadow-offset-y: 2px;
 
             // 拖动区域
             title-area := TouchArea {
@@ -473,6 +604,7 @@ export component App inherits Window {
 
         // 选项卡式主界面
         TabWidget {
+            current-index <=> AppState.current-tab;
             // 设备管理选项卡
             Tab {
                 title: "设备管理";
@@ -480,50 +612,76 @@ export component App inherits Window {
                 HorizontalBox {
                     // 左侧设备列表区域
                     VerticalBox {
-                        width: 25%;
-                        padding: 10px;
+                        width: 30%;
+                        padding: 8px;
 
                         // 工具栏
                         VerticalBox {
-                            spacing: 1px;
+                            spacing: 3px;
                             
+                            // 第一行：添加/删除
                             HorizontalBox {
-                                height: 40px;
-                                spacing: 10px;
+                                spacing: 6px;
 
                                 Button {
                                     text: "添加设备";
-                                    clicked => {
-                                        AppState.add-device();
-                                    }
+                                    clicked => { AppState.add-device(); }
                                 }
 
                                 Button {
                                     text: "删除设备";
                                     enabled: AppState.selected-device-index >= 0;
-                                    clicked => {
-                                        AppState.delete-device(AppState.selected-device-index);
-                                    }
+                                    clicked => { AppState.delete-device(AppState.selected-device-index); }
                                 }
                             }
                             
-                            // 全选/全不选按钮
+                            // 第二行：全选/全不选
                             HorizontalBox {
-                                height: 40px;
-                                spacing: 10px;
+                                spacing: 6px;
 
                                 Button {
                                     text: "全选";
-                                    clicked => {
-                                        AppState.select-all-devices();
-                                    }
+                                    clicked => { AppState.select-all-devices(); }
                                 }
 
                                 Button {
                                     text: "全不选";
-                                    clicked => {
-                                        AppState.deselect-all-devices();
+                                    clicked => { AppState.deselect-all-devices(); }
+                                }
+                            }
+
+                            // 第三行：排序
+                            HorizontalBox {
+                                spacing: 6px;
+
+                                Text {
+                                    text: "排序:";
+                                    vertical-alignment: center;
+                                    font-size: 12px;
+                                    color: #666;
+                                    width: 36px;
+                                }
+
+                                sort-combo := ComboBox {
+                                    model: AppState.sort-options;
+                                    selected(sort-field) => {
+                                        AppState.sort-devices(sort-field);
                                     }
+                                }
+                            }
+
+                            // 第四行：导入/导出
+                            HorizontalBox {
+                                spacing: 6px;
+
+                                Button {
+                                    text: "导入YAML";
+                                    clicked => { AppState.import-devices(); }
+                                }
+
+                                Button {
+                                    text: "导出YAML";
+                                    clicked => { AppState.export-devices(); }
                                 }
                             }
                         }
@@ -701,7 +859,13 @@ export component App inherits Window {
                                 Button {
                                     text: "测试连接";
                                     clicked => {
-                                        AppState.test-connection(AppState.selected-device-index);
+                                        AppState.test-connection(
+                                            AppState.selected-device-index,
+                                            device-ip.text,
+                                            device-port.text.to-float(),
+                                            device-username.text,
+                                            device-password.text
+                                        );
                                     }
                                 }
                             }
@@ -710,17 +874,19 @@ export component App inherits Window {
                 }
             }
             
-            // 批量操作面板
+            // 批量操作面板（分组视觉）
             Rectangle {
-                height: 260px;
+                height: 280px;
                 background: white;
                 border-radius: 8px;
                 border-width: 1px;
                 border-color: #ddd;
+                drop-shadow-blur: 4px;
+                drop-shadow-color: #00000010;
                 
                 VerticalBox {
                     padding: 10px;
-                    spacing: 8px;
+                    spacing: 6px;
                     
                     Text {
                         text: "批量操作";
@@ -731,186 +897,158 @@ export component App inherits Window {
                     
                     ScrollView {
                         VerticalLayout {
-                            spacing: 6px;
+                            spacing: 8px;
                             alignment: start;
                             
-                            // 进程控制组
-                            HorizontalLayout {
-                                spacing: 6px;
-                                alignment: stretch;
+                            // ══ 进程控制组 ══
+                            Rectangle {
+                                height: 80px;
+                                background: #f8f9fa;
+                                border-radius: 6px;
                                 
-                                Button {
-                                    text: "批量启动";
-                                    primary: true;
-                                    enabled: !AppState.is-operating && AppState.has-selected-devices;
-                                    clicked => {
-                                        AppState.batch-start();
-                                    }
-                                }
-                                
-                                Button {
-                                    text: "批量停止";
-                                    enabled: !AppState.is-operating && AppState.has-selected-devices;
-                                    clicked => {
-                                        AppState.batch-stop();
-                                    }
-                                }
-                                
-                                Button {
-                                    text: "批量同步时间";
-                                    enabled: !AppState.is-operating && AppState.has-selected-devices;
-                                    clicked => {
-                                        AppState.batch-sync-time();
-                                    }
-                                }
-                            }
-                            
-                            // 文件管理组
-                            VerticalLayout {
-                                spacing: 5px;
-                                alignment: start;
-                                
-                                // 选择文件和远程路径在同一行
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    alignment: start;
-                                    
-                                    Button {
-                                        text: "选择文件";
-                                        clicked => {
-                                            AppState.select-file();
-                                        }
-                                    }
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 4px;
                                     
                                     Text {
-                                        text: AppState.selected-file-path == "" ? "未选择" : AppState.selected-file-path;
+                                        text: "── 进程控制 ──";
                                         font-size: 11px;
-                                        vertical-alignment: center;
+                                        font-weight: 600;
+                                        color: #888;
+                                        horizontal-alignment: center;
                                     }
                                     
-                                    Text { 
-                                        text: "远程:";
-                                        width: 45px;
-                                        vertical-alignment: center;
-                                        font-size: 12px;
-                                    }
-                                    LineEdit {
-                                        text <=> AppState.remote-path;
-                                        placeholder-text: "/tmp/file";
-                                        preferred-width: 150px;
-                                    }
-                                }
-                                
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    alignment: stretch;
-                                    
-                                    Button {
-                                        text: "批量上传";
-                                        enabled: !AppState.is-operating && AppState.selected-file-path != "";
-                                        clicked => {
-                                            AppState.batch-upload();
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: stretch;
+                                        
+                                        Button {
+                                            text: "批量重启CODESYS";
+                                            primary: true;
+                                            enabled: !AppState.is-operating && AppState.has-selected-devices;
+                                            clicked => {
+                                                AppState.show-confirm("批量重启CODESYS", "确认要对所选设备执行批量重启吗？将先停止再启动CODESYS服务。", "batch-restart");
+                                            }
+                                        }
+                                        
+                                        Button {
+                                            text: "批量同步时间";
+                                            enabled: !AppState.is-operating && AppState.has-selected-devices;
+                                            clicked => { AppState.batch-sync-time(); }
                                         }
                                     }
-                                         Button {
-                                    text: "批量下载";
-                                    enabled: !AppState.is-operating && AppState.has-selected-devices;
-                                    clicked => {
-                                        AppState.batch-download();
-                                    }
-                                }
-                                
-                                Button {
-                                    text: "批量删除";
-                                    enabled: !AppState.is-operating && AppState.has-selected-devices;
-                                    clicked => {
-                                        AppState.batch-delete();
-                                    }
-                                }
                                 }
                             }
                             
-            // 命令执行组
-                            VerticalLayout {
-                                spacing: 5px;
-                                alignment: start;
+                            // ══ 文件管理组 ══
+                            Rectangle {
+                                height: 110px;
+                                background: #f8f9fa;
+                                border-radius: 6px;
                                 
-                                // 模板和命令在同一行
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    alignment: start;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 4px;
                                     
-                                    Text { 
-                                        text: "模板:";
-                                        width: 40px;
-                                        vertical-alignment: center;
-                                        font-size: 12px;
-                                        color: #666;
+                                    Text {
+                                        text: "── 文件管理 ──";
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: #888;
+                                        horizontal-alignment: center;
                                     }
                                     
-                                    template-combo := ComboBox {
-                                        width: 140px;
-                                        model: AppState.command-templates;
-                                        selected(template) => {
-                                            AppState.select-command-template(template);
-                                            template-name.text = template;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        
+                                        Button {
+                                            text: "选择文件";
+                                            clicked => { AppState.select-file(); }
                                         }
-                                    }
-                                    
-                                    Text { 
-                                        text: "命令:";
-                                        width: 40px;
-                                        vertical-alignment: center;
-                                        font-size: 12px;
-                                        color: #666;
-                                    }
-                                    
-                                    LineEdit {
-                                        text <=> AppState.command-text;
-                                        placeholder-text: "输入命令或从模板选择";
-                                    }
-                                }
-                                
-                                // 模板管理行
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    alignment: start;
-                                    
-                                    Text { 
-                                        text: "模板名:";
-                                        width: 50px;
-                                        vertical-alignment: center;
-                                        font-size: 12px;
-                                    }
-                                    template-name := LineEdit {
-                                        placeholder-text: "输入模板名称";
-                                        preferred-width: 220px;
-                                    }
-                                    
-                                    Button {
-                                        text: "保存模板";
-                                        enabled: AppState.command-text != "" && template-name.text != "";
-                                        clicked => {
-                                            AppState.save-command-template(template-name.text, AppState.command-text);
+                                        Text {
+                                            text: AppState.selected-file-path == "" ? "未选择" : AppState.selected-file-path;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
                                         }
+                                        Text { text: "远程:"; width: 36px; vertical-alignment: center; font-size: 12px; }
+                                        LineEdit { text <=> AppState.remote-path; placeholder-text: "/home/user/.../Application/"; }
                                     }
-                                    Button {
-                                        text: "删除模板";
-                                        enabled: template-name.text != "";
-                                        clicked => {
-                                            AppState.delete-command-template(template-name.text);
+                                    
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: stretch;
+                                        
+                                        Button {
+                                            text: "批量上传";
+                                            enabled: !AppState.is-operating && AppState.selected-file-path != "";
+                                            clicked => { AppState.batch-upload(); }
+                                        }
+                                        Button {
+                                            text: "批量下载";
+                                            enabled: !AppState.is-operating && AppState.has-selected-devices;
+                                            clicked => { AppState.batch-download(); }
+                                        }
+                                        Button {
+                                            text: "批量删除";
+                                            enabled: !AppState.is-operating && AppState.has-selected-devices;
+                                            clicked => {
+                                                AppState.show-confirm("批量删除文件", "确认要删除所选设备上的远程文件吗？此操作不可恢复。", "batch-delete");
+                                            }
                                         }
                                     }
                                 }
+                            }
+                            
+                            // ══ 命令执行组 ══
+                            Rectangle {
+                                height: 130px;
+                                background: #f8f9fa;
+                                border-radius: 6px;
                                 
-                                HorizontalLayout {
-                                    alignment: start;
-                                    Button {
-                                        text: "执行命令";
-                                        primary: true;
-                                        enabled: !AppState.is-operating && AppState.command-text != "" && AppState.has-selected-devices;
-                                        clicked => {
-                                            AppState.batch-execute-command();
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 4px;
+                                    
+                                    Text {
+                                        text: "── 命令执行 ──";
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: #888;
+                                        horizontal-alignment: center;
+                                    }
+                                    
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        Text { text: "模板:"; width: 36px; vertical-alignment: center; font-size: 12px; color: #666; }
+                                        template-combo := ComboBox {
+                                            width: 130px;
+                                            model: AppState.command-templates;
+                                            selected(template) => {
+                                                AppState.select-command-template(template);
+                                                template-name.text = template;
+                                            }
+                                        }
+                                        Text { text: "命令:"; width: 36px; vertical-alignment: center; font-size: 12px; color: #666; }
+                                        LineEdit { text <=> AppState.command-text; placeholder-text: "输入命令或从模板选择"; }
+                                    }
+                                    
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        Text { text: "模板名:"; width: 46px; vertical-alignment: center; font-size: 12px; }
+                                        template-name := LineEdit { placeholder-text: "输入模板名称"; preferred-width: 200px; }
+                                        Button { text: "保存模板"; enabled: AppState.command-text != "" && template-name.text != ""; clicked => { AppState.save-command-template(template-name.text, AppState.command-text); } }
+                                        Button { text: "删除模板"; enabled: template-name.text != ""; clicked => { AppState.delete-command-template(template-name.text); } }
+                                    }
+                                    
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        Button {
+                                            text: "执行命令";
+                                            primary: true;
+                                            enabled: !AppState.is-operating && AppState.command-text != "" && AppState.has-selected-devices;
+                                            clicked => { AppState.batch-execute-command(); }
                                         }
                                     }
                                 }
@@ -922,11 +1060,13 @@ export component App inherits Window {
             
             // 日志面板
             Rectangle {
-                height: 150px;
+                height: 200px;
                 background: white;
                 border-radius: 8px;
                 border-width: 1px;
                 border-color: #ddd;
+                drop-shadow-blur: 4px;
+                drop-shadow-color: #00000010;
                 
                 VerticalLayout {
                     padding: 10px;
@@ -964,6 +1104,7 @@ export component App inherits Window {
                     }
                     
                     log-scroll := ScrollView {
+                        viewport-y <=> AppState.scroll-position;
                         VerticalLayout {
                             alignment: start;
                             log-display := Text {
@@ -982,11 +1123,12 @@ export component App inherits Window {
                             AppState.clear-logs();
                         }
                     }
-                        }
-                    }
                 }
             }
             }
+            }
+            }
+
             // 监控选项卡
             Tab {
                 title: "设备监控";
@@ -997,15 +1139,17 @@ export component App inherits Window {
                         spacing: 15px;
 
                         for device[i] in AppState.devices: Rectangle {
-                            height: 320px;
+                            height: 240px;
                                 background: white;
                                 border-radius: 8px;
                                 border-width: 1px;
                                 border-color: #ddd;
+                                drop-shadow-blur: 4px;
+                                drop-shadow-color: #00000012;
                                 
                                 VerticalLayout {
-                                    padding: 10px;
-                                    spacing: 8px;
+                                    padding: 8px;
+                                    spacing: 4px;
                                     
                                     // 标题行
                                     HorizontalLayout {
@@ -1013,13 +1157,13 @@ export component App inherits Window {
                                         Text {
                                             text: device.name;
                                             font-weight: 700;
-                                            font-size: 14px;
+                                            font-size: 13px;
                                             color: #1976d2;
                                         }
                                         Text {
                                             text: device.ip;
                                             color: #666;
-                                            font-size: 12px;
+                                            font-size: 11px;
                                         }
                                         Rectangle {} // Spacer
                                         Text {
@@ -1029,73 +1173,90 @@ export component App inherits Window {
                                             color: device.status == 1 ? #4caf50 : 
                                                    device.status == 2 ? #ff9800 : 
                                                    device.status == 3 ? #f44336 : #9e9e9e;
-                                            font-size: 12px;
+                                            font-size: 11px;
                                         }
                                     }
                                     
                                     // 折线图区域 - 第一行
                                     HorizontalLayout {
-                                        spacing: 10px;
+                                        spacing: 8px;
                                         
-                                        // CPU双核心使用率（合并）
+                                        // CPU双核心使用率（合并 + 图例）
                                         VerticalLayout {
-                                            spacing: 3px;
-                                            Text { 
-                                                text: "CPU: " + round(device.cpu0-usage * 10) / 10 + "% / " + round(device.cpu1-usage * 10) / 10 + "%"; 
-                                                font-size: 11px; 
-                                                color: (device.cpu0-usage > 80 || device.cpu1-usage > 80) ? #f44336 : #4caf50;
-                                                font-weight: 700;
+                                            spacing: 2px;
+                                            HorizontalLayout {
+                                                spacing: 4px;
+                                                Text { 
+                                                    text: "CPU: " + round(device.cpu0-usage * 10) / 10 + "% / " + round(device.cpu1-usage * 10) / 10 + "%"; 
+                                                    font-size: 10px; 
+                                                    color: (device.cpu0-usage > 80 || device.cpu1-usage > 80) ? #f44336 : #4caf50;
+                                                    font-weight: 700;
+                                                }
+                                                Rectangle {} // spacer
+                                                // 图例
+                                                Rectangle { width: 8px; height: 8px; border-radius: 4px; background: #4caf50; }
+                                                Text { text: "C0"; font-size: 8px; color: #888; vertical-alignment: center; }
+                                                Rectangle { width: 8px; height: 8px; border-radius: 4px; background: #2196f3; }
+                                                Text { text: "C1"; font-size: 8px; color: #888; vertical-alignment: center; }
                                             }
                                             Image {
-                                                height: 100px;
+                                                height: 60px;
                                                 source: device.cpu-dual-history-image;
                                                 image-fit: fill;
                                             }
                                         }
                                         
-                                        // CPU双核心温度（合并）
+                                        // 温度（合并 + 图例）
                                         VerticalLayout {
-                                            spacing: 3px;
-                                            Text { 
-                                                text: "Temp: " + round(device.cpu0-temp * 10) / 10 + "°C / " + round(device.cpu1-temp * 10) / 10 + "°C"; 
-                                                font-size: 11px; 
-                                                color: (device.cpu0-temp > 80 || device.cpu1-temp > 80) ? #f44336 : #ff6b6b;
-                                                font-weight: 700;
+                                            spacing: 2px;
+                                            HorizontalLayout {
+                                                spacing: 4px;
+                                                Text { 
+                                                    text: "Temp: " + round(device.cpu0-temp * 10) / 10 + "°C / " + round(device.cpu1-temp * 10) / 10 + "°C";
+                                                    font-size: 10px; 
+                                                    color: (device.cpu0-temp > 80 || device.cpu1-temp > 80) ? #f44336 : #ff6b6b;
+                                                    font-weight: 700;
+                                                }
+                                                Rectangle {} // spacer
+                                                Rectangle { width: 8px; height: 8px; border-radius: 4px; background: #ff6b6b; }
+                                                Text { text: "T0"; font-size: 8px; color: #888; vertical-alignment: center; }
+                                                Rectangle { width: 8px; height: 8px; border-radius: 4px; background: #ffa500; }
+                                                Text { text: "T1"; font-size: 8px; color: #888; vertical-alignment: center; }
                                             }
                                             Image {
-                                                height: 100px;
+                                                height: 60px;
                                                 source: device.cpu-temp-dual-history-image;
                                                 image-fit: fill;
                                             }
                                         }
                                         
-                                        // 内存 折线图
+                                        // 内存
                                         VerticalLayout {
-                                            spacing: 3px;
+                                            spacing: 2px;
                                             Text { 
                                                 text: "MEM: " + round(device.memory-usage * 10) / 10 + "%"; 
-                                                font-size: 11px; 
+                                                font-size: 10px; 
                                                 color: device.memory-usage > 80 ? #f44336 : #2196f3;
                                                 font-weight: 700;
                                             }
                                             Image {
-                                                height: 100px;
+                                                height: 60px;
                                                 source: device.memory-history-image;
                                                 image-fit: fill;
                                             }
                                         }
                                         
-                                        // 磁盘 折线图
+                                        // 磁盘可用空间
                                         VerticalLayout {
-                                            spacing: 3px;
+                                            spacing: 2px;
                                             Text { 
-                                                text: "DISK: " + round(device.disk-usage * 10) / 10 + "%"; 
-                                                font-size: 11px; 
-                                                color: device.disk-usage > 80 ? #f44336 : #ff9800;
+                                                text: "FlsAvailable: " + round(device.disk-usage) + " MB";
+                                                font-size: 10px; 
+                                                color: #ff9800;
                                                 font-weight: 700;
                                             }
                                             Image {
-                                                height: 100px;
+                                                height: 60px;
                                                 source: device.disk-history-image;
                                                 image-fit: fill;
                                             }
@@ -1104,19 +1265,19 @@ export component App inherits Window {
                                     
                                     // 第二行 - CODESYS 折线图和运行时间
                                     HorizontalLayout {
-                                        spacing: 10px;
+                                        spacing: 8px;
                                         
                                         // CODESYS CPU
                                         VerticalLayout {
-                                            spacing: 3px;
+                                            spacing: 2px;
                                             Text { 
                                                 text: "CODESYS CPU: " + round(device.codesys-cpu * 10) / 10 + "%"; 
-                                                font-size: 11px; 
+                                                font-size: 10px; 
                                                 color: device.codesys-cpu > 80 ? #f44336 : #9c27b0;
                                                 font-weight: 700;
                                             }
                                             Image {
-                                                height: 100px;
+                                                height: 60px;
                                                 source: device.codesys-cpu-history-image;
                                                 image-fit: fill;
                                             }
@@ -1124,33 +1285,33 @@ export component App inherits Window {
                                         
                                         // CODESYS MEM
                                         VerticalLayout {
-                                            spacing: 3px;
+                                            spacing: 2px;
                                             Text { 
                                                 text: "CODESYS MEM: " + round(device.codesys-mem * 10) / 10 + " MB"; 
-                                                font-size: 11px; 
+                                                font-size: 10px; 
                                                 color: #00bcd4;
                                                 font-weight: 700;
                                             }
                                             Image {
-                                                height: 100px;
+                                                height: 60px;
                                                 source: device.codesys-mem-history-image;
                                                 image-fit: fill;
                                             }
                                         }
                                         
-                                        // 运行时间（文本形式）
+                                        // 运行时间
                                         VerticalLayout {
-                                            spacing: 5px;
+                                            spacing: 2px;
                                             Text {
                                                 text: "运行时间";
-                                                font-size: 11px;
+                                                font-size: 10px;
                                                 color: #666;
                                                 font-weight: 700;
                                                 horizontal-alignment: center;
                                             }
                                             Text {
                                                 text: round(device.uptime / 360.0) / 10 + " h";
-                                                font-size: 24px;
+                                                font-size: 20px;
                                                 color: #1976d2;
                                                 font-weight: 700;
                                                 horizontal-alignment: center;
@@ -1295,11 +1456,37 @@ export component App inherits Window {
                                         confirm-pwd.text = "";
                                     }
                                 }
+
+                                // 密码修改反馈
+                                if AppState.password-message != "": Rectangle {
+                                    height: 30px;
+                                    background: AppState.password-message-success ? #e8f5e9 : #ffebee;
+                                    border-radius: 4px;
+                                    border-width: 1px;
+                                    border-color: AppState.password-message-success ? #4caf50 : #ef5350;
+
+                                    Text {
+                                        text: AppState.password-message;
+                                        color: AppState.password-message-success ? #2e7d32 : #c62828;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        font-size: 12px;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+
+        // 确认弹窗（全局覆盖层）
+        ConfirmDialog {
+            dialog-visible: AppState.confirm-visible;
+            dialog-title: AppState.confirm-title;
+            dialog-message: AppState.confirm-message;
+            confirmed => { AppState.confirm-action(); }
+            cancelled => { AppState.cancel-confirm(); }
         }
     }
 }

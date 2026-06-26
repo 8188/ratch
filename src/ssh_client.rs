@@ -236,6 +236,8 @@ impl SSHClient {
     }
 
     pub fn execute_command(&self, command: &str, _timeout: Duration) -> Result<String, String> {
+        // 注意：命令执行超时由底层TCP连接的 read_timeout/write_timeout 控制
+        // （在 connect_with_timeout 中已设置），无需在此处额外处理
         if let Some(session) = &self.session {
             execute_command(session, command)
         } else {

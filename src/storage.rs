@@ -1,4 +1,4 @@
-use crate::models::{CommandTemplate, Device, User, UserRole, SystemSettings};
+use crate::models::{CommandTemplate, Device, DeviceExport, User, UserRole, SystemSettings};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -80,19 +80,31 @@ pub fn load_devices() -> Result<Vec<Device>, String> {
 pub fn save_devices(devices: &[Device]) -> Result<(), String> {
     ensure_config_dir()?;
 
-    // 加载现有的命令模板（如果有）
-    let templates = load_command_templates().unwrap_or_else(|_| CommandTemplate::default_templates());
+    // 读取现有文件中的命令模板（避免交叉调用 load_command_templates）
+    let templates = {
+        let file_path = get_devices_file_path()?;
+        if file_path.exists() {
+            let content = fs::read_to_string(&file_path)
+                .map_err(|e| format!("读取配置文件失败: {}", e))?;
+            let data: StorageData = serde_json::from_str(&content)
+                .unwrap_or_else(|_| StorageData {
+                    devices: Vec::new(),
+                    command_templates: CommandTemplate::default_templates(),
+                });
+            data.command_templates
+        } else {
+            CommandTemplate::default_templates()
+        }
+    };
 
     let storage_data = StorageData {
         devices: devices.to_vec(),
         command_templates: templates,
     };
 
-    // 序列化为 JSON
     let json = serde_json::to_string_pretty(&storage_data)
         .map_err(|e| format!("序列化失败: {}", e))?;
 
-    // 写入文件
     let file_path = get_devices_file_path()?;
     fs::write(&file_path, json)
         .map_err(|e| format!("写入配置文件失败: {}", e))?;
@@ -129,19 +141,31 @@ pub fn load_command_templates() -> Result<Vec<CommandTemplate>, String> {
 pub fn save_command_templates(templates: &[CommandTemplate]) -> Result<(), String> {
     ensure_config_dir()?;
 
-    // 加载现有的设备列表（如果有）
-    let devices = load_devices().unwrap_or_default();
+    // 读取现有文件中的设备列表（避免交叉调用 load_devices）
+    let devices = {
+        let file_path = get_devices_file_path()?;
+        if file_path.exists() {
+            let content = fs::read_to_string(&file_path)
+                .map_err(|e| format!("读取配置文件失败: {}", e))?;
+            let data: StorageData = serde_json::from_str(&content)
+                .unwrap_or_else(|_| StorageData {
+                    devices: Vec::new(),
+                    command_templates: Vec::new(),
+                });
+            data.devices
+        } else {
+            Vec::new()
+        }
+    };
 
     let storage_data = StorageData {
         devices,
         command_templates: templates.to_vec(),
     };
 
-    // 序列化为 JSON
     let json = serde_json::to_string_pretty(&storage_data)
         .map_err(|e| format!("序列化失败: {}", e))?;
 
-    // 写入文件
     let file_path = get_devices_file_path()?;
     fs::write(&file_path, json)
         .map_err(|e| format!("写入配置文件失败: {}", e))?;
@@ -218,6 +242,22 @@ pub fn load_settings() -> Result<SystemSettings, String> {
     Ok(settings)
 }
 
+/// 导出设备列表为 YAML 字符串（不含密码）
+pub fn export_devices_yaml(devices: &[Device]) -> Result<String, String> {
+    let exports: Vec<DeviceExport> = devices.iter()
+        .map(DeviceExport::from_device)
+        .collect();
+    serde_yaml::to_string(&exports)
+        .map_err(|e| format!("YAML序列化失败: {}", e))
+}
+
+/// 从 YAML 字符串导入设备列表
+pub fn import_devices_yaml(yaml_str: &str) -> Result<Vec<Device>, String> {
+    let exports: Vec<DeviceExport> = serde_yaml::from_str(yaml_str)
+        .map_err(|e| format!("YAML解析失败: {}", e))?;
+    Ok(exports.iter().map(Device::from_export).collect())
+}
+
 /// 保存系统设置
 pub fn save_settings(settings: &SystemSettings) -> Result<(), String> {
     ensure_config_dir()?;
@@ -235,22 +275,18 @@ pub fn save_settings(settings: &SystemSettings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::DeviceStatus;
 
     #[test]
     fn test_save_and_load_devices() {
-        let device = Device {
-            id: "test-id".to_string(),
-            name: "Test Device".to_string(),
-            ip: "192.168.1.100".to_string(),
-            port: 22,
-            username: "admin".to_string(),
-            password_encrypted: "encrypted_pass".to_string(),
-            status: DeviceStatus::Unknown,
-            is_selected: false,
-        };
+        let mut device = Device::empty();
+        device.id = "test-id".to_string();
+        device.name = "Test Device".to_string();
+        device.ip = "192.168.1.100".to_string();
+        device.port = 22;
+        device.username = "admin".to_string();
+        device.password_encrypted = "encrypted_pass".to_string();
 
-        let devices = vec![device.clone()];
+        let devices = vec![device];
         save_devices(&devices).unwrap();
         
         let loaded = load_devices().unwrap();

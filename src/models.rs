@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use chrono::{DateTime, Local};
+use std::collections::VecDeque;
 
 /// 用户信息
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,9 +90,8 @@ pub struct DeviceMonitorInfo {
     pub memory_total: u64,
     pub memory_used: u64,
     pub memory_percent: f32,
-    pub disk_total: u64,
-    pub disk_used: u64,
-    pub disk_percent: f32,
+    /// 磁盘可用空间（MB，statvfs 获取，同 CP100.c）
+    pub disk_available_mb: u64,
     pub codesys_cpu_percent: f32,
     pub codesys_memory_mb: f32,
     pub uptime_seconds: u64,
@@ -137,21 +137,21 @@ pub struct Device {
     #[serde(skip)]
     pub monitor_info: DeviceMonitorInfo,
     #[serde(skip)]
-    pub cpu0_history: Vec<f32>,
+    pub cpu0_history: VecDeque<f32>,
     #[serde(skip)]
-    pub cpu1_history: Vec<f32>,
+    pub cpu1_history: VecDeque<f32>,
     #[serde(skip)]
-    pub cpu0_temp_history: Vec<f32>,
+    pub cpu0_temp_history: VecDeque<f32>,
     #[serde(skip)]
-    pub cpu1_temp_history: Vec<f32>,
+    pub cpu1_temp_history: VecDeque<f32>,
     #[serde(skip)]
-    pub memory_history: Vec<f32>,
+    pub memory_history: VecDeque<f32>,
     #[serde(skip)]
-    pub disk_history: Vec<f32>,
+    pub disk_history: VecDeque<f32>,
     #[serde(skip)]
-    pub codesys_cpu_history: Vec<f32>,
+    pub codesys_cpu_history: VecDeque<f32>,
     #[serde(skip)]
-    pub codesys_mem_history: Vec<f32>,
+    pub codesys_mem_history: VecDeque<f32>,
 }
 
 impl Device {
@@ -168,14 +168,14 @@ impl Device {
             status: DeviceStatus::Unknown,
             is_selected: false,
             monitor_info: DeviceMonitorInfo::default(),
-            cpu0_history: Vec::new(),
-            cpu1_history: Vec::new(),
-            cpu0_temp_history: Vec::new(),
-            cpu1_temp_history: Vec::new(),
-            memory_history: Vec::new(),
-            disk_history: Vec::new(),
-            codesys_cpu_history: Vec::new(),
-            codesys_mem_history: Vec::new(),
+            cpu0_history: VecDeque::new(),
+            cpu1_history: VecDeque::new(),
+            cpu0_temp_history: VecDeque::new(),
+            cpu1_temp_history: VecDeque::new(),
+            memory_history: VecDeque::new(),
+            disk_history: VecDeque::new(),
+            codesys_cpu_history: VecDeque::new(),
+            codesys_mem_history: VecDeque::new(),
         }
     }
 
@@ -191,14 +191,60 @@ impl Device {
             status: DeviceStatus::Unknown,
             is_selected: false,
             monitor_info: DeviceMonitorInfo::default(),
-            cpu0_history: Vec::new(),
-            cpu1_history: Vec::new(),
-            cpu0_temp_history: Vec::new(),
-            cpu1_temp_history: Vec::new(),
-            memory_history: Vec::new(),
-            disk_history: Vec::new(),
-            codesys_cpu_history: Vec::new(),
-            codesys_mem_history: Vec::new(),
+            cpu0_history: VecDeque::new(),
+            cpu1_history: VecDeque::new(),
+            cpu0_temp_history: VecDeque::new(),
+            cpu1_temp_history: VecDeque::new(),
+            memory_history: VecDeque::new(),
+            disk_history: VecDeque::new(),
+            codesys_cpu_history: VecDeque::new(),
+            codesys_mem_history: VecDeque::new(),
+        }
+    }
+}
+
+/// 设备导出结构体（不含加密密码，安全导出）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceExport {
+    pub id: String,
+    pub name: String,
+    pub ip: String,
+    pub port: u16,
+    pub username: String,
+}
+
+impl DeviceExport {
+    pub fn from_device(device: &Device) -> Self {
+        Self {
+            id: device.id.clone(),
+            name: device.name.clone(),
+            ip: device.ip.clone(),
+            port: device.port,
+            username: device.username.clone(),
+        }
+    }
+}
+
+impl Device {
+    pub fn from_export(exp: &DeviceExport) -> Self {
+        Self {
+            id: exp.id.clone(),
+            name: exp.name.clone(),
+            ip: exp.ip.clone(),
+            port: exp.port,
+            username: exp.username.clone(),
+            password_encrypted: String::new(),
+            status: DeviceStatus::Unknown,
+            is_selected: false,
+            monitor_info: DeviceMonitorInfo::default(),
+            cpu0_history: VecDeque::new(),
+            cpu1_history: VecDeque::new(),
+            cpu0_temp_history: VecDeque::new(),
+            cpu1_temp_history: VecDeque::new(),
+            memory_history: VecDeque::new(),
+            disk_history: VecDeque::new(),
+            codesys_cpu_history: VecDeque::new(),
+            codesys_mem_history: VecDeque::new(),
         }
     }
 }

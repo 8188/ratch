@@ -17,13 +17,22 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+/// 安全获取 Mutex 锁（支持 poison 恢复）
+#[inline]
+fn lock_safe<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| {
+        eprintln!("[WARN] Mutex was poisoned, recovering data");
+        poisoned.into_inner()
+    })
+}
+
 /// 辅助函数：延迟后重置操作标志
 fn reset_operating_flag_after_delay(
     ui_weak: slint::Weak<App>,
     settings: Arc<Mutex<SystemSettings>>
 ) {
     thread::spawn(move || {
-        let delay = settings.lock().unwrap().operation_reset_delay_secs;
+        let delay = lock_safe(&settings).operation_reset_delay_secs;
         thread::sleep(Duration::from_secs(delay));
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = ui_weak.upgrade() {
@@ -60,7 +69,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
     let users = storage::load_users().unwrap_or_default();
     
     // 创建日志管理器
-    let logger = Logger::new();
+    let mut logger = Logger::new();
     
     // 创建UI窗口
     let ui = App::new()?;
@@ -70,6 +79,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
     ui.global::<AppState>().set_auto_refresh_interval(settings.auto_refresh_interval_seconds as i32);
     ui.global::<AppState>().set_history_max_points(settings.history_max_points as i32);
     ui.global::<AppState>().set_default_remote_path(settings.default_remote_path.clone().into());
+    ui.global::<AppState>().set_remote_path(settings.default_remote_path.clone().into());
     ui.global::<AppState>().set_log_max_file_size((settings.log_max_file_size / (1024 * 1024)) as i32);
     ui.global::<AppState>().set_log_max_files(settings.log_max_files as i32);
     ui.global::<AppState>().set_operation_reset_delay_secs(settings.operation_reset_delay_secs as i32);
@@ -100,13 +110,16 @@ fn run_app() -> Result<(), slint::PlatformError> {
     let settings_shared = Arc::new(Mutex::new(settings));
     let users_shared = Arc::new(Mutex::new(users));
     
+    // 将配置引用传给Logger，使日志轮转使用用户配置
+    logger.set_settings(Arc::clone(&settings_shared));
+    
     // 登录回调
     {
         let ui_weak = ui.as_weak();
         let users = Arc::clone(&users_shared);
         ui.global::<AppState>().on_login(move |username, password| {
             let ui = ui_weak.unwrap();
-            let users = users.lock().unwrap();
+            let users = lock_safe(&users);
             
             if let Some(user) = users.iter().find(|u| u.username == username.as_str()) {
                 if user.verify_password(password.as_str()) {
@@ -132,7 +145,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // 保存设置回调
+    // 保存设置回调（文件 I/O 放到后台线程，避免卡死 UI）
     {
         let ui_weak = ui.as_weak();
         let settings_clone = Arc::clone(&settings_shared);
@@ -148,49 +161,55 @@ fn run_app() -> Result<(), slint::PlatformError> {
             status_interval,
             log_interval
         | {
-            let ui = ui_weak.unwrap();
-            let mut settings = settings_clone.lock().unwrap();
-            
-            settings.ssh_timeout_seconds = ssh_timeout as u64;
-            settings.auto_refresh_interval_seconds = refresh_interval as u64;
-            settings.history_max_points = history_points as usize;
-            settings.default_remote_path = remote_path.to_string();
-            settings.log_max_file_size = (log_size as u64) * 1024 * 1024; // MB转字节
-            settings.log_max_files = log_files as usize;
-            settings.operation_reset_delay_secs = op_delay as u64;
-            settings.status_check_interval_secs = status_interval as u64;
-            settings.log_update_interval_ms = log_interval as u64;
-            
-            // 同时更新UI显示的值
-            ui.global::<AppState>().set_ssh_timeout(ssh_timeout);
-            ui.global::<AppState>().set_auto_refresh_interval(refresh_interval);
-            ui.global::<AppState>().set_history_max_points(history_points);
-            ui.global::<AppState>().set_default_remote_path(remote_path);
-            ui.global::<AppState>().set_log_max_file_size(log_size);
-            ui.global::<AppState>().set_log_max_files(log_files);
-            ui.global::<AppState>().set_operation_reset_delay_secs(op_delay);
-            ui.global::<AppState>().set_status_check_interval_secs(status_interval);
-            ui.global::<AppState>().set_log_update_interval_ms(log_interval);
-            
-            match storage::save_settings(&settings) {
-                Ok(_) => {
-                     logger_clone.info("系统".to_string(), "保存设置".to_string(), "设置已保存".to_string());
-                }
-                Err(e) => {
-                    logger_clone.error("系统".to_string(), "保存设置".to_string(), format!("失败: {}", e));
-                }
+            {
+                let mut settings = lock_safe(&settings_clone);
+                
+                settings.ssh_timeout_seconds = ssh_timeout as u64;
+                settings.auto_refresh_interval_seconds = refresh_interval as u64;
+                settings.history_max_points = history_points as usize;
+                settings.default_remote_path = remote_path.to_string();
+                settings.log_max_file_size = (log_size as u64) * 1024 * 1024;
+                settings.log_max_files = log_files as usize;
+                settings.operation_reset_delay_secs = op_delay as u64;
+                settings.status_check_interval_secs = status_interval as u64;
+                settings.log_update_interval_ms = log_interval as u64;
             }
+            
+            // 在后台线程执行文件写入，避免阻塞 UI
+            let settings_to_save = {
+                let s = lock_safe(&settings_clone);
+                s.clone()
+            };
+            let ui_weak_bg = ui_weak.clone();
+            let logger_bg = logger_clone.clone();
+            thread::spawn(move || {
+                let result = storage::save_settings(&settings_to_save);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak_bg.upgrade() {
+                        match result {
+                            Ok(_) => {
+                                logger_bg.info("系统".to_string(), "保存设置".to_string(), "设置已保存".to_string());
+                            }
+                            Err(e) => {
+                                ui.global::<AppState>().set_error_message(format!("保存设置失败: {}", e).into());
+                                logger_bg.error("系统".to_string(), "保存设置".to_string(), format!("失败: {}", e));
+                            }
+                        }
+                    }
+                });
+            });
         });
     }
 
-    // 刷新监控信息回调
+    // 刷新监控信息回调（并行 SSH + 状态检测合并 + 增量历史更新）
     {
         let ui_weak = ui.as_weak();
         let devices = Arc::clone(&devices_shared);
         let settings = Arc::clone(&settings_shared);
+        let logger_for_monitor = logger.clone();
         ui.global::<AppState>().on_refresh_monitor_info(move || {
-            let devices_guard = devices.lock().unwrap();
-            let settings_guard = settings.lock().unwrap();
+            let devices_guard = lock_safe(&devices);
+            let settings_guard = lock_safe(&settings);
             
             // 复制需要的信息以避免在线程中持有锁
             let devices_to_monitor: Vec<(usize, String, u16, String, String)> = devices_guard.iter().enumerate()
@@ -200,110 +219,118 @@ fn run_app() -> Result<(), slint::PlatformError> {
             drop(devices_guard); // 释放锁
 
             let timeout = Duration::from_secs(settings_guard.ssh_timeout_seconds);
-            let devices_clone = Arc::clone(&devices);
-            let settings_clone = Arc::clone(&settings);
-            let ui_weak_clone = ui_weak.clone();
-
-            thread::spawn(move || {
-                for (index, ip, port, username, pwd_enc) in devices_to_monitor {
+            drop(settings_guard);
+            
+            // 为每个设备创建独立线程并行获取监控数据（核心性能优化）
+            for (index, ip, port, username, pwd_enc) in devices_to_monitor {
+                let ui_weak_inner = ui_weak.clone();
+                let devices_inner = Arc::clone(&devices);
+                let settings_inner = Arc::clone(&settings);
+                let logger_inner = logger_for_monitor.clone();
+                
+                thread::spawn(move || {
                     let password = match crypto::decrypt_password(&pwd_enc) {
                         Ok(p) => p,
-                        Err(_) => continue,
+                        Err(_) => return,
                     };
 
-                    if let Ok(info) = monitor::get_monitor_info(&ip, port, &username, &password, timeout) {
-                        let ui_weak_inner = ui_weak_clone.clone();
-                        let devices_inner = Arc::clone(&devices_clone);
-                        let settings_inner = Arc::clone(&settings_clone);
-                        let info_clone = info.clone(); // Clone info to move into closure
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = ui_weak_inner.upgrade() {
-                                let mut devices = devices_inner.lock().unwrap();
-                                let settings = settings_inner.lock().unwrap();
-                                if index < devices.len() {
-                                    // 更新监控信息
-                                    devices[index].monitor_info = info_clone.clone();
-                                    
-                                    // 使用统一的历史点数
-                                    let max_points = settings.history_max_points;
-                                    
-                                    // 更新CPU0历史数据
-                                    devices[index].cpu0_history.push(info_clone.cpu0_usage);
-                                    if devices[index].cpu0_history.len() > max_points {
-                                        devices[index].cpu0_history.remove(0);
+                    // 获取监控信息（含状态检测，合并为单次 SSH 连接）
+                    let (info, new_status) = match monitor::get_monitor_info(&ip, port, &username, &password, timeout) {
+                        Ok(result) => result,
+                        Err(_) => return,
+                    };
+                    
+                    // 在 UI 线程中更新状态
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_weak_inner.upgrade() {
+                            let mut devices = devices_lock_safe(&devices_inner);
+                            if index < devices.len() {
+                                // 检测状态变化并记录日志
+                                let old_status = devices[index].status;
+                                if old_status != new_status {
+                                    let device_name = devices[index].name.clone();
+                                    let status_text = match new_status {
+                                        DeviceStatus::OnlineAndRunning => "在线运行",
+                                        DeviceStatus::OnlineAndStopped => "在线停止",
+                                        DeviceStatus::ConnectionFailed => "连接失败",
+                                        DeviceStatus::Unknown => "未知",
+                                    };
+                                    if new_status == DeviceStatus::ConnectionFailed {
+                                        logger_inner.error(device_name, "状态检测".to_string(), status_text.to_string());
+                                    } else if new_status == DeviceStatus::OnlineAndRunning {
+                                        logger_inner.success(device_name, "状态检测".to_string(), status_text.to_string());
+                                    } else {
+                                        logger_inner.warning(device_name, "状态检测".to_string(), status_text.to_string());
                                     }
-                                    
-                                    // 更新CPU1历史数据
-                                    devices[index].cpu1_history.push(info_clone.cpu1_usage);
-                                    if devices[index].cpu1_history.len() > max_points {
-                                        devices[index].cpu1_history.remove(0);
-                                    }
-                                    
-                                    // 更新CPU0温度历史数据
-                                    devices[index].cpu0_temp_history.push(info_clone.cpu0_temp);
-                                    if devices[index].cpu0_temp_history.len() > max_points {
-                                        devices[index].cpu0_temp_history.remove(0);
-                                    }
-                                    
-                                    // 更新CPU1温度历史数据
-                                    devices[index].cpu1_temp_history.push(info_clone.cpu1_temp);
-                                    if devices[index].cpu1_temp_history.len() > max_points {
-                                        devices[index].cpu1_temp_history.remove(0);
-                                    }
-                                    
-                                    // 更新内存历史数据
-                                    devices[index].memory_history.push(info_clone.memory_percent);
-                                    if devices[index].memory_history.len() > max_points {
-                                        devices[index].memory_history.remove(0);
-                                    }
-                                    
-                                    // 更新磁盘历史数据
-                                    devices[index].disk_history.push(info_clone.disk_percent);
-                                    if devices[index].disk_history.len() > max_points {
-                                        devices[index].disk_history.remove(0);
-                                    }
-                                    
-                                    // 更新 CODESYS CPU 历史数据
-                                    devices[index].codesys_cpu_history.push(info_clone.codesys_cpu_percent);
-                                    if devices[index].codesys_cpu_history.len() > max_points {
-                                        devices[index].codesys_cpu_history.remove(0);
-                                    }
-                                    
-                                    // 更新 CODESYS MEM 历史数据
-                                    devices[index].codesys_mem_history.push(info_clone.codesys_memory_mb);
-                                    if devices[index].codesys_mem_history.len() > max_points {
-                                        devices[index].codesys_mem_history.remove(0);
-                                    }
-                                    
-                                    // 重新生成设备UI模型以更新所有图表
-                                    let device_models: Vec<PLCDevice> = devices.iter().map(device_to_ui).collect();
-                                    ui.global::<AppState>().set_devices(slint::ModelRc::from(device_models.as_slice()));
                                 }
+                                
+                                // 更新监控信息和状态
+                                devices[index].monitor_info = info;
+                                devices[index].status = new_status;
+                                
+                                let max_points = lock_safe(&settings_inner).history_max_points;
+                                
+                                // 增量更新历史数据（仅更新当前设备）
+                                // 先复制值到局部变量（f32: Copy），再获取可变借用
+                                let (cpu0, cpu1, cpu0t, cpu1t, mem, disk, cc, cm) = {
+                                    let mi = &devices[index].monitor_info;
+                                    (mi.cpu0_usage, mi.cpu1_usage,
+                                     mi.cpu0_temp, mi.cpu1_temp,
+                                     mi.memory_percent, mi.disk_available_mb as f32,
+                                     mi.codesys_cpu_percent, mi.codesys_memory_mb)
+                                };
+                                let d = &mut devices[index];
+                                push_history(&mut d.cpu0_history, cpu0, max_points);
+                                push_history(&mut d.cpu1_history, cpu1, max_points);
+                                push_history(&mut d.cpu0_temp_history, cpu0t, max_points);
+                                push_history(&mut d.cpu1_temp_history, cpu1t, max_points);
+                                push_history(&mut d.memory_history, mem, max_points);
+                                push_history(&mut d.disk_history, disk, max_points);
+                                push_history(&mut d.codesys_cpu_history, cc, max_points);
+                                push_history(&mut d.codesys_mem_history, cm, max_points);
+                                
+                                // 重新生成设备UI模型以更新图表
+                                let device_models: Vec<PLCDevice> = devices.iter().map(device_to_ui).collect();
+                                ui.global::<AppState>().set_devices(slint::ModelRc::from(device_models.as_slice()));
                             }
-                        });
-                    }
-                }
-            });
+                        }
+                    });
+                });
+            }
         });
     }
 
-    // 自动刷新监控信息定时器 
+    // 自动刷新监控信息定时器（仅在设备监控页时刷新，避免无谓的 SSH 查询）
     {
         let ui_weak = ui.as_weak();
         let settings_for_timer = Arc::clone(&settings_shared);
-        let interval = settings_for_timer.lock().unwrap().auto_refresh_interval_seconds;
+        let interval = lock_safe(&settings_for_timer).auto_refresh_interval_seconds;
         let monitor_timer = slint::Timer::default();
         
         monitor_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(interval), move || {
             if let Some(ui) = ui_weak.upgrade() {
-                ui.global::<AppState>().invoke_refresh_monitor_info();
+                // 仅在设备监控页（Tab index = 1）时刷新监控信息
+                if ui.global::<AppState>().get_current_tab() == 1 {
+                    ui.global::<AppState>().invoke_refresh_monitor_info();
+                }
             }
         });
         
-        // 初始立即刷新一次
-        ui.global::<AppState>().invoke_refresh_monitor_info();
-        
         std::mem::forget(monitor_timer);
+    }
+
+    // 错误消息自动清除定时器（3 秒后清除非空的错误提示）
+    {
+        let ui_weak = ui.as_weak();
+        let error_timer = slint::Timer::default();
+        error_timer.start(slint::TimerMode::Repeated, Duration::from_secs(3), move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                if !ui.global::<AppState>().get_error_message().is_empty() {
+                    ui.global::<AppState>().set_error_message("".into());
+                }
+            }
+        });
+        std::mem::forget(error_timer);
     }
 
     // 修改密码回调
@@ -313,11 +340,12 @@ fn run_app() -> Result<(), slint::PlatformError> {
         let logger_clone = logger.clone();
         ui.global::<AppState>().on_change_password(move |old_pwd, new_pwd, confirm_pwd| {
             let ui = ui_weak.unwrap();
-            let mut users = users.lock().unwrap();
+            let mut users = lock_safe(&users);
             let current_username = ui.global::<AppState>().get_current_username();
             
             if new_pwd != confirm_pwd {
-                ui.global::<AppState>().set_error_message("两次输入的新密码不一致".into());
+                ui.global::<AppState>().set_password_message("两次输入的新密码不一致".into());
+                ui.global::<AppState>().set_password_message_success(false);
                 return;
             }
             
@@ -325,13 +353,16 @@ fn run_app() -> Result<(), slint::PlatformError> {
                 if user.verify_password(old_pwd.as_str()) {
                     user.update_password(new_pwd.as_str());
                     if let Err(e) = storage::save_users(&users) {
-                        ui.global::<AppState>().set_error_message(format!("保存密码失败: {}", e).into());
+                        ui.global::<AppState>().set_password_message(format!("保存密码失败: {}", e).into());
+                        ui.global::<AppState>().set_password_message_success(false);
                     } else {
                         logger_clone.info("系统".to_string(), "修改密码".to_string(), "密码修改成功".to_string());
-                        ui.global::<AppState>().set_error_message("".into());
+                        ui.global::<AppState>().set_password_message("密码修改成功".into());
+                        ui.global::<AppState>().set_password_message_success(true);
                     }
                 } else {
-                    ui.global::<AppState>().set_error_message("旧密码错误".into());
+                    ui.global::<AppState>().set_password_message("旧密码错误".into());
+                    ui.global::<AppState>().set_password_message_success(false);
                 }
             }
         });
@@ -343,7 +374,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
         let devices = Arc::clone(&devices_shared);
         ui.global::<AppState>().on_add_device(move || {
             let ui = ui_weak.unwrap();
-            let mut devices = devices.lock().unwrap();
+            let mut devices = lock_safe(&devices);
             
             let new_device = Device::empty();
             devices.push(new_device);
@@ -362,7 +393,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
         let devices = Arc::clone(&devices_shared);
         ui.global::<AppState>().on_delete_device(move |index| {
             let ui = ui_weak.unwrap();
-            let mut devices = devices.lock().unwrap();
+            let mut devices = lock_safe(&devices);
             
             if index >= 0 && (index as usize) < devices.len() {
                 devices.remove(index as usize);
@@ -386,7 +417,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
         ui.global::<AppState>().on_save_device_changes(
             move |id, name, ip, port, username, password| {
                 let ui = ui_weak.unwrap();
-                let mut devices = devices.lock().unwrap();
+                let mut devices = lock_safe(&devices);
                 
                 // 验证输入
                 if name.is_empty() || ip.is_empty() || username.is_empty() {
@@ -450,28 +481,31 @@ fn run_app() -> Result<(), slint::PlatformError> {
     {
         let devices = Arc::clone(&devices_shared);
         let logger_clone = logger.clone();
-        ui.global::<AppState>().on_test_connection(move |index| {
-            let mut devices = devices.lock().unwrap();
+        ui.global::<AppState>().on_test_connection(move |index, ip_input, port_input, username_input, password_input| {
+            let mut devices = lock_safe(&devices);
             
             if index >= 0 && (index as usize) < devices.len() {
                 let device = &mut devices[index as usize];
                 let device_name = device.name.clone();
-                let ip = device.ip.clone();
-                let port = device.port;
-                let username = device.username.clone();
-                let password_encrypted = device.password_encrypted.clone();
+                let ip = ip_input.to_string();
+                let port = port_input as u16;
+                let username = username_input.to_string();
+                
+                let password = if password_input.is_empty() {
+                    match crypto::decrypt_password(&device.password_encrypted) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            logger_clone.error(device_name, "测试连接".to_string(), format!("密码解密失败: {}", e));
+                            return;
+                        }
+                    }
+                } else {
+                    password_input.to_string()
+                };
                 
                 // 在新线程中测试连接
                 let logger = logger_clone.clone();
                 thread::spawn(move || {
-                    let password = match crypto::decrypt_password(&password_encrypted) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            logger.error(device_name, "测试连接".to_string(), format!("密码解密失败: {}", e));
-                            return;
-                        }
-                    };
-                    
                     match ssh_client::test_connection(&ip, port, &username, &password) {
                         Ok(status) => {
                             let status_text = match status {
@@ -497,7 +531,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
         let devices = Arc::clone(&devices_shared);
         ui.global::<AppState>().on_toggle_device_selection(move |index| {
             let ui = ui_weak.unwrap();
-            let mut devices = devices.lock().unwrap();
+            let mut devices = lock_safe(&devices);
             
             if index >= 0 && (index as usize) < devices.len() {
                 devices[index as usize].is_selected = !devices[index as usize].is_selected;
@@ -517,7 +551,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
         let devices = Arc::clone(&devices_shared);
         ui.global::<AppState>().on_select_all_devices(move || {
             let ui = ui_weak.unwrap();
-            let mut devices = devices.lock().unwrap();
+            let mut devices = lock_safe(&devices);
             
             for device in devices.iter_mut() {
                 device.is_selected = true;
@@ -535,7 +569,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
         let devices = Arc::clone(&devices_shared);
         ui.global::<AppState>().on_deselect_all_devices(move || {
             let ui = ui_weak.unwrap();
-            let mut devices = devices.lock().unwrap();
+            let mut devices = lock_safe(&devices);
             
             for device in devices.iter_mut() {
                 device.is_selected = false;
@@ -547,48 +581,15 @@ fn run_app() -> Result<(), slint::PlatformError> {
         });
     }
     
-    // 批量启动
-    {
-        let ui_weak = ui.as_weak();
-        let devices = Arc::clone(&devices_shared);
-        let settings_for_start = Arc::clone(&settings_shared);
-        let logger_clone = logger.clone();
-        ui.global::<AppState>().on_batch_start(move || {
-            let ui = ui_weak.unwrap();
-            let devices = devices.lock().unwrap();
-            let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
-            
-            if selected.is_empty() {
-                return;
-            }
-            
-            ui.global::<AppState>().set_is_operating(true);
-            batch_executor::batch_start(selected, logger_clone.clone());
-            
-            // 延迟后重置操作标志
-            let ui_weak_inner = ui.as_weak();
-            let settings_inner = Arc::clone(&settings_for_start);
-            thread::spawn(move || {
-                let delay = settings_inner.lock().unwrap().operation_reset_delay_secs;
-                thread::sleep(std::time::Duration::from_secs(delay));
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui_weak_inner.upgrade() {
-                        ui.global::<AppState>().set_is_operating(false);
-                    }
-                });
-            });
-        });
-    }
-    
-    // 批量停止
+    // 批量重启CODESYS（停止→等待→启动）
     {
         let ui_weak = ui.as_weak();
         let devices = Arc::clone(&devices_shared);
         let settings = Arc::clone(&settings_shared);
         let logger_clone = logger.clone();
-        ui.global::<AppState>().on_batch_stop(move || {
+        ui.global::<AppState>().on_batch_restart(move || {
             let ui = ui_weak.unwrap();
-            let devices = devices.lock().unwrap();
+            let devices = lock_safe(&devices);
             let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
             
             if selected.is_empty() {
@@ -596,7 +597,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
             }
             
             ui.global::<AppState>().set_is_operating(true);
-            batch_executor::batch_stop(selected, logger_clone.clone());
+            batch_executor::batch_restart(selected, logger_clone.clone());
             reset_operating_flag_after_delay(ui.as_weak(), Arc::clone(&settings));
         });
     }
@@ -609,7 +610,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
         let logger_clone = logger.clone();
         ui.global::<AppState>().on_batch_sync_time(move || {
             let ui = ui_weak.unwrap();
-            let devices = devices.lock().unwrap();
+            let devices = lock_safe(&devices);
             let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
             
             if selected.is_empty() {
@@ -639,7 +640,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
                         // 根据当前远程路径的情况智能设置新路径
                         let new_remote = if current_remote.is_empty() {
                             // 如果远程路径为空，使用默认路径
-                            format!("/tmp/{}", name_str)
+                            format!("{}{}", constants::DEFAULT_REMOTE_PATH, name_str)
                         } else if current_remote.ends_with('/') {
                             // 如果以/结尾，直接添加文件名
                             format!("{}{}", current_remote, name_str)
@@ -648,7 +649,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
                             format!("{}/{}", &current_remote[..last_slash], name_str)
                         } else {
                             // 没有/符号，使用默认路径
-                            format!("/tmp/{}", name_str)
+                            format!("{}{}", constants::DEFAULT_REMOTE_PATH, name_str)
                         };
                         ui.global::<AppState>().set_remote_path(new_remote.into());
                     }
@@ -665,7 +666,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
         let logger_clone = logger.clone();
         ui.global::<AppState>().on_batch_upload(move || {
             let ui = ui_weak.unwrap();
-            let devices = devices.lock().unwrap();
+            let devices = lock_safe(&devices);
             let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
             let local_file = ui.global::<AppState>().get_selected_file_path().to_string();
             let remote_path = ui.global::<AppState>().get_remote_path().to_string();
@@ -688,7 +689,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
         let logger_clone = logger.clone();
         ui.global::<AppState>().on_batch_download(move || {
             let ui = ui_weak.unwrap();
-            let devices = devices.lock().unwrap();
+            let devices = lock_safe(&devices);
             let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
             let remote_path = ui.global::<AppState>().get_remote_path().to_string();
             
@@ -714,7 +715,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
         let logger_clone = logger.clone();
         ui.global::<AppState>().on_batch_delete(move || {
             let ui = ui_weak.unwrap();
-            let devices = devices.lock().unwrap();
+            let devices = lock_safe(&devices);
             let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
             let remote_path = ui.global::<AppState>().get_remote_path().to_string();
             
@@ -736,7 +737,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
         let logger_clone = logger.clone();
         ui.global::<AppState>().on_batch_execute_command(move || {
             let ui = ui_weak.unwrap();
-            let devices = devices.lock().unwrap();
+            let devices = lock_safe(&devices);
             let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
             let command = ui.global::<AppState>().get_command_text().to_string();
             
@@ -750,13 +751,18 @@ fn run_app() -> Result<(), slint::PlatformError> {
         });
     }
     
+    // 日志增量索引：清空和定时器共享
+    let log_last_index = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    
     // 清空日志
     {
         let ui_weak = ui.as_weak();
         let logger_clone = logger.clone();
+        let last_idx = std::rc::Rc::clone(&log_last_index);
         ui.global::<AppState>().on_clear_logs(move || {
             let ui = ui_weak.unwrap();
             logger_clone.clear_logs();
+            last_idx.set(0);
             ui.global::<AppState>().set_log_text("".into());
             ui.global::<AppState>().set_all_log_text("".into());
         });
@@ -768,7 +774,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
         let templates = Arc::clone(&templates_shared);
         ui.global::<AppState>().on_select_command_template(move |template_name| {
             let ui = ui_weak.unwrap();
-            let templates = templates.lock().unwrap();
+            let templates = lock_safe(&templates);
             
             if let Some(template) = templates.iter().find(|t| t.name == template_name.as_str()) {
                 ui.global::<AppState>().set_command_text(template.command.clone().into());
@@ -788,7 +794,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
                 ui.global::<AppState>().set_error_message("模板名和命令不能为空".into());
                 return;
             }
-            let mut templates_lock = templates.lock().unwrap();
+            let mut templates_lock = lock_safe(&templates);
             if let Some(t) = templates_lock.iter_mut().find(|t| t.name == name) {
                 t.command = cmd.clone();
             } else {
@@ -814,7 +820,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
         ui.global::<AppState>().on_delete_command_template(move |template_name| {
             let ui = ui_weak.unwrap();
             let name = template_name.to_string();
-            let mut templates_lock = templates.lock().unwrap();
+            let mut templates_lock = lock_safe(&templates);
             let before = templates_lock.len();
             templates_lock.retain(|t| t.name != name);
             if templates_lock.len() == before {
@@ -845,106 +851,53 @@ fn run_app() -> Result<(), slint::PlatformError> {
         });
     }
     
-    // 定时更新日志显示
+    // 定时更新日志显示（增量追加，避免全量重建）
     {
         let ui_weak = ui.as_weak();
         let logger_clone = logger.clone();
-        let log_interval = settings_shared.lock().unwrap().log_update_interval_ms;
+        let log_interval = lock_safe(&settings_shared).log_update_interval_ms;
         let timer = slint::Timer::default();
+        let last_index = std::rc::Rc::clone(&log_last_index);
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(log_interval), move || {
             if let Some(ui) = ui_weak.upgrade() {
-                let all_logs = logger_clone.get_all_logs();
-                ui.global::<AppState>().set_all_log_text(all_logs.clone().into());
-                
-                // 总是更新显示的日志，根据当前筛选器
-                let current_filter = ui.global::<AppState>().get_log_filter_device().to_string();
-                if current_filter == constants::LOG_FILTER_ALL_DEVICES || current_filter.is_empty() {
-                    ui.global::<AppState>().set_log_text(all_logs.into());
-                } else {
-                    let filtered = logger_clone.filter_by_device(&current_filter);
-                    ui.global::<AppState>().set_log_text(filtered.into());
+                let current_idx = last_index.get();
+                let (new_text, new_total) = logger_clone.get_new_logs(current_idx);
+                // 检测日志是否被清空（total < last_index）
+                if new_total < current_idx {
+                    last_index.set(0);
+                    return;
+                }
+                if new_total > current_idx {
+                    last_index.set(new_total);
+                    
+                    // 增量追加到 all_log_text
+                    let current_all = ui.global::<AppState>().get_all_log_text().to_string();
+                    let updated_all = if current_all.is_empty() {
+                        new_text.clone()
+                    } else {
+                        format!("{}\n{}", current_all, new_text)
+                    };
+                    ui.global::<AppState>().set_all_log_text(updated_all.clone().into());
+                    
+                    // 根据当前筛选器更新显示的日志
+                    let current_filter = ui.global::<AppState>().get_log_filter_device().to_string();
+                    if current_filter == constants::LOG_FILTER_ALL_DEVICES || current_filter.is_empty() {
+                        ui.global::<AppState>().set_log_text(updated_all.into());
+                    } else {
+                        // 筛选模式下使用全量重建（仅涉及文本操作，开销小）
+                        let filtered = logger_clone.filter_by_device(&current_filter);
+                        ui.global::<AppState>().set_log_text(filtered.into());
+                    }
+                    // 自动滚动到底部（设置大值会被 ScrollView 钳位到最大可滚动位置）
+                    ui.global::<AppState>().set_scroll_position(999999.0);
                 }
             }
         });
         std::mem::forget(timer);
     }
     
-    // 定时检测设备状态
-    {
-        let ui_weak = ui.as_weak();
-        let devices = Arc::clone(&devices_shared);
-        let logger_clone = logger.clone();
-        let status_interval = settings_shared.lock().unwrap().status_check_interval_secs;
-        let status_timer = slint::Timer::default();
-        status_timer.start(slint::TimerMode::Repeated, Duration::from_secs(status_interval), move || {
-            if let Some(ui) = ui_weak.upgrade() {
-                let devices_clone = Arc::clone(&devices);
-                let device_list: Vec<(String, String, u16, String, String, usize)> = {
-                    let devices_lock = devices.lock().unwrap();
-                    devices_lock.iter().enumerate().map(|(idx, d)| {
-                        (d.name.clone(), d.ip.clone(), d.port, d.username.clone(), d.password_encrypted.clone(), idx)
-                    }).collect()
-                };
-                
-                for (device_name, ip, port, username, password_encrypted, device_index) in device_list {
-                    // 在新线程中检测状态
-                    let ui_weak_inner = ui.as_weak();
-                    let devices_inner = Arc::clone(&devices_clone);
-                    let logger = logger_clone.clone();
-                    thread::spawn(move || {
-                        if let Ok(password) = crypto::decrypt_password(&password_encrypted) {
-                            match ssh_client::test_connection(&ip, port, &username, &password) {
-                                Ok(status) => {
-                                    // 记录状态变化
-                                    let status_text = match status {
-                                        DeviceStatus::OnlineAndRunning => "在线运行",
-                                        DeviceStatus::OnlineAndStopped => "在线停止",
-                                        DeviceStatus::ConnectionFailed => "连接失败",
-                                        DeviceStatus::Unknown => "未知",
-                                    };
-                                    
-                                    // 更新状态并在UI线程刷新列表，同时记录一次日志
-                                    let changed = {
-                                        let mut devices = devices_inner.lock().unwrap();
-                                        if device_index < devices.len() {
-                                            let old_status = devices[device_index].status;
-                                            devices[device_index].status = status;
-                                            old_status != status
-                                        } else { false }
-                                    };
-                                    // 根据变化与状态记录一次日志
-                                    if changed {
-                                        if status == DeviceStatus::ConnectionFailed {
-                                            logger.error(device_name.clone(), "状态检测".to_string(), status_text.to_string());
-                                        } else if status == DeviceStatus::OnlineAndRunning {
-                                            logger.success(device_name.clone(), "状态检测".to_string(), status_text.to_string());
-                                        } else {
-                                            logger.warning(device_name.clone(), "状态检测".to_string(), status_text.to_string());
-                                        }
-                                    } else {
-                                        logger.info(device_name.clone(), "状态检测".to_string(), status_text.to_string());
-                                    }
-                                    // 在UI线程中更新设备列表
-                                    let _ = slint::invoke_from_event_loop(move || {
-                                        if let Some(ui) = ui_weak_inner.upgrade() {
-                                            let devices = devices_inner.lock().unwrap();
-                                            let devices_snapshot: Vec<PLCDevice> = devices.iter().map(device_to_ui).collect();
-                                            ui.global::<AppState>().set_devices(slint::ModelRc::from(devices_snapshot.as_slice()));
-                                        }
-                                    });
-                                }
-                                Err(e) => {
-                                    // 检测失败时记录错误
-                                    logger.error(device_name, "状态检测".to_string(), format!("失败: {}", e));
-                                }
-                            }
-                        }
-                    });
-                }
-            }
-        });
-        std::mem::forget(status_timer);
-    }
+    // 状态检测已合并到监控刷新中（单次 SSH 连接同时获取监控数据和进程状态）
+    // 无需独立的状态检测定时器，避免重复 SSH 连接
     
     // 移动窗口回调
     {
@@ -972,7 +925,7 @@ fn run_app() -> Result<(), slint::PlatformError> {
                     
                     unsafe {
                         // 查找窗口句柄 (使用窗口标题)
-                        let title: Vec<u16> = "PLC批量管理系统"
+                        let title: Vec<u16> = constants::APP_WINDOW_TITLE
                             .encode_utf16()
                             .chain(std::iter::once(0))
                             .collect();
@@ -992,48 +945,229 @@ fn run_app() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.global::<AppState>().on_close_window(move || {
             if let Some(ui) = ui_weak.upgrade() {
+                // 优雅退出：隐藏窗口后事件循环自然结束，
+                // 所有 Arc/Mutex 的 Drop 链会正常执行清理
                 ui.hide().ok();
-                std::process::exit(0);
             }
         });
     }
-    
+
+    // 导出设备列表为 YAML
+    {
+        let ui_weak = ui.as_weak();
+        let devices = Arc::clone(&devices_shared);
+        let logger_clone = logger.clone();
+        ui.global::<AppState>().on_export_devices(move || {
+            let ui = ui_weak.unwrap();
+            let devices = lock_safe(&devices);
+
+            match storage::export_devices_yaml(&devices) {
+                Ok(yaml) => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("YAML", &["yaml", "yml"])
+                        .set_file_name("devices.yaml")
+                        .save_file()
+                    {
+                        match std::fs::write(&path, &yaml) {
+                            Ok(_) => {
+                                logger_clone.info("系统".to_string(), "导出设备".to_string(), format!("已导出 {}", path.display()));
+                            }
+                            Err(e) => {
+                                ui.global::<AppState>().set_error_message(format!("写入文件失败: {}", e).into());
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    ui.global::<AppState>().set_error_message(e.into());
+                }
+            }
+        });
+    }
+
+    // 导入设备列表从 YAML
+    {
+        let ui_weak = ui.as_weak();
+        let devices = Arc::clone(&devices_shared);
+        let logger_clone = logger.clone();
+        ui.global::<AppState>().on_import_devices(move || {
+            let ui = ui_weak.unwrap();
+
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("YAML", &["yaml", "yml"])
+                .pick_file()
+            {
+                match std::fs::read_to_string(&path) {
+                    Ok(yaml) => {
+                        match storage::import_devices_yaml(&yaml) {
+                            Ok(new_devices) => {
+                                let mut devices = lock_safe(&devices);
+                                let count = new_devices.len();
+                                for d in new_devices {
+                                    devices.push(d);
+                                }
+                                let device_models: Vec<PLCDevice> = devices.iter().map(device_to_ui).collect();
+                                ui.global::<AppState>().set_devices(slint::ModelRc::from(device_models.as_slice()));
+                                let _ = storage::save_devices(&devices);
+                                update_device_filter_list(&ui, &devices);
+                                logger_clone.info("系统".to_string(), "导入设备".to_string(), format!("导入 {} 台设备", count));
+                            }
+                            Err(e) => {
+                                ui.global::<AppState>().set_error_message(e.into());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        ui.global::<AppState>().set_error_message(format!("读取文件失败: {}", e).into());
+                    }
+                }
+            }
+        });
+    }
+
+    // 排序设备列表
+    {
+        let ui_weak = ui.as_weak();
+        let devices = Arc::clone(&devices_shared);
+        ui.global::<AppState>().on_sort_devices(move |sort_field| {
+            let ui = ui_weak.unwrap();
+            let mut devices = lock_safe(&devices);
+
+            match sort_field.as_str() {
+                "名称" => devices.sort_by(|a, b| a.name.cmp(&b.name)),
+                "IP" => devices.sort_by(|a, b| a.ip.cmp(&b.ip)),
+                "状态" => devices.sort_by(|a, b| {
+                    let order = |s: &DeviceStatus| match s {
+                        DeviceStatus::OnlineAndRunning => 0,
+                        DeviceStatus::OnlineAndStopped => 1,
+                        DeviceStatus::ConnectionFailed => 2,
+                        DeviceStatus::Unknown => 3,
+                    };
+                    order(&a.status).cmp(&order(&b.status))
+                }),
+                _ => {}
+            }
+
+            let device_models: Vec<PLCDevice> = devices.iter().map(device_to_ui).collect();
+            ui.global::<AppState>().set_devices(slint::ModelRc::from(device_models.as_slice()));
+        });
+    }
+
+    // 显示确认弹窗
+    {
+        let ui_weak = ui.as_weak();
+        ui.global::<AppState>().on_show_confirm(move |title, message, action_type| {
+            let ui = ui_weak.unwrap();
+            ui.global::<AppState>().set_confirm_title(title);
+            ui.global::<AppState>().set_confirm_message(message);
+            ui.global::<AppState>().set_confirm_action_type(action_type);
+            ui.global::<AppState>().set_confirm_visible(true);
+        });
+    }
+
+    // 取消确认弹窗
+    {
+        let ui_weak = ui.as_weak();
+        ui.global::<AppState>().on_cancel_confirm(move || {
+            let ui = ui_weak.unwrap();
+            ui.global::<AppState>().set_confirm_visible(false);
+        });
+    }
+
+    // 确认弹窗后执行操作
+    {
+        let ui_weak = ui.as_weak();
+        let devices = Arc::clone(&devices_shared);
+        let settings = Arc::clone(&settings_shared);
+        let logger_clone = logger.clone();
+        ui.global::<AppState>().on_confirm_action(move || {
+            let ui = ui_weak.unwrap();
+            let action_type = ui.global::<AppState>().get_confirm_action_type().to_string();
+            ui.global::<AppState>().set_confirm_visible(false);
+
+            match action_type.as_str() {
+                "batch-restart" => {
+                    let devices = lock_safe(&devices);
+                    let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
+                    if !selected.is_empty() {
+                        ui.global::<AppState>().set_is_operating(true);
+                        batch_executor::batch_restart(selected, logger_clone.clone());
+                        reset_operating_flag_after_delay(ui.as_weak(), Arc::clone(&settings));
+                    }
+                }
+                "batch-delete" => {
+                    let devices = lock_safe(&devices);
+                    let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
+                    let remote_path = ui.global::<AppState>().get_remote_path().to_string();
+                    if !selected.is_empty() {
+                        ui.global::<AppState>().set_is_operating(true);
+                        batch_executor::batch_delete(selected, remote_path, logger_clone.clone());
+                        reset_operating_flag_after_delay(ui.as_weak(), Arc::clone(&settings));
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+
+    // 切换全屏日志
+    {
+        let ui_weak = ui.as_weak();
+        ui.global::<AppState>().on_toggle_fullscreen_log(move || {
+            let ui = ui_weak.unwrap();
+            let current = ui.global::<AppState>().get_log_fullscreen();
+            ui.global::<AppState>().set_log_fullscreen(!current);
+        });
+    }
+
     ui.run()
 }
 
 /// 将Device转换为UI的PLCDevice
 fn device_to_ui(device: &Device) -> PLCDevice {
+    // VecDeque → Vec 用于图表渲染（数据量小，拷贝开销可忽略）
+    macro_rules! hvec {
+        ($field:ident) => { device.$field.iter().copied().collect::<Vec<f32>>() };
+    }
+    let cpu0_h = hvec!(cpu0_history);
+    let cpu1_h = hvec!(cpu1_history);
+    let cpu0t_h = hvec!(cpu0_temp_history);
+    let cpu1t_h = hvec!(cpu1_temp_history);
+    let mem_h = hvec!(memory_history);
+    let disk_h = hvec!(disk_history);
+    let cc_h = hvec!(codesys_cpu_history);
+    let cm_h = hvec!(codesys_mem_history);
+
     // 生成单线折线图图片
-    let cpu0_history_image = generate_chart_image(&device.cpu0_history, 100.0, "#4caf50", device.cpu0_history.last().copied().unwrap_or(0.0) > 80.0);
-    let cpu1_history_image = generate_chart_image(&device.cpu1_history, 100.0, "#4caf50", device.cpu1_history.last().copied().unwrap_or(0.0) > 80.0);
-    let cpu0_temp_history_image = generate_chart_image(&device.cpu0_temp_history, 100.0, "#ff6b6b", device.cpu0_temp_history.last().copied().unwrap_or(0.0) > 80.0);
-    let cpu1_temp_history_image = generate_chart_image(&device.cpu1_temp_history, 100.0, "#ff6b6b", device.cpu1_temp_history.last().copied().unwrap_or(0.0) > 80.0);
+    let cpu0_history_image = generate_chart_image(&cpu0_h, 100.0, "#4caf50", cpu0_h.last().copied().unwrap_or(0.0) > 80.0);
+    let cpu1_history_image = generate_chart_image(&cpu1_h, 100.0, "#4caf50", cpu1_h.last().copied().unwrap_or(0.0) > 80.0);
+    let cpu0_temp_history_image = generate_chart_image(&cpu0t_h, 100.0, "#ff6b6b", cpu0t_h.last().copied().unwrap_or(0.0) > 80.0);
+    let cpu1_temp_history_image = generate_chart_image(&cpu1t_h, 100.0, "#ff6b6b", cpu1t_h.last().copied().unwrap_or(0.0) > 80.0);
     
     // 生成双线图表（CPU双核心和温度双核心）
-    let cpu_warning = device.cpu0_history.last().copied().unwrap_or(0.0) > 80.0 || device.cpu1_history.last().copied().unwrap_or(0.0) > 80.0;
+    let cpu_warning = cpu0_h.last().copied().unwrap_or(0.0) > 80.0 || cpu1_h.last().copied().unwrap_or(0.0) > 80.0;
     let cpu_dual_history_image = generate_dual_chart_image(
-        &device.cpu0_history, 
-        &device.cpu1_history, 
+        &cpu0_h, &cpu1_h, 
         100.0, 
         "#4caf50",  // 深绿色 - CPU0
         "#2196f3",  // 蓝色 - CPU1
         cpu_warning
     );
     
-    let temp_warning = device.cpu0_temp_history.last().copied().unwrap_or(0.0) > 80.0 || device.cpu1_temp_history.last().copied().unwrap_or(0.0) > 80.0;
+    let temp_warning = cpu0t_h.last().copied().unwrap_or(0.0) > 80.0 || cpu1t_h.last().copied().unwrap_or(0.0) > 80.0;
     let cpu_temp_dual_history_image = generate_dual_chart_image(
-        &device.cpu0_temp_history, 
-        &device.cpu1_temp_history, 
+        &cpu0t_h, &cpu1t_h, 
         100.0, 
         "#ff6b6b",  // 红色 - 温度0
         "#ffa500",  // 橙色 - 温度1
         temp_warning
     );
     
-    let memory_history_image = generate_chart_image(&device.memory_history, 100.0, "#2196f3", device.memory_history.last().copied().unwrap_or(0.0) > 80.0);
-    let disk_history_image = generate_chart_image(&device.disk_history, 100.0, "#ff9800", device.disk_history.last().copied().unwrap_or(0.0) > 80.0);
-    let codesys_cpu_history_image = generate_chart_image(&device.codesys_cpu_history, 100.0, "#9c27b0", device.codesys_cpu_history.last().copied().unwrap_or(0.0) > 80.0);
-    let codesys_mem_history_image = generate_chart_image(&device.codesys_mem_history, 1000.0, "#00bcd4", false);
+    let memory_history_image = generate_chart_image(&mem_h, 100.0, "#2196f3", mem_h.last().copied().unwrap_or(0.0) > 80.0);
+    let disk_max = disk_h.iter().copied().fold(100.0f32, f32::max) * 1.2;
+    let disk_history_image = generate_chart_image(&disk_h, disk_max, "#ff9800", false);
+    let codesys_cpu_history_image = generate_chart_image(&cc_h, 100.0, "#9c27b0", cc_h.last().copied().unwrap_or(0.0) > 80.0);
+    let codesys_mem_history_image = generate_chart_image(&cm_h, 1000.0, "#00bcd4", false);
     
     PLCDevice {
         id: device.id.clone().into(),
@@ -1048,7 +1182,7 @@ fn device_to_ui(device: &Device) -> PLCDevice {
         cpu0_temp: device.monitor_info.cpu0_temp,
         cpu1_temp: device.monitor_info.cpu1_temp,
         memory_usage: device.monitor_info.memory_percent,
-        disk_usage: device.monitor_info.disk_percent,
+        disk_usage: device.monitor_info.disk_available_mb as f32,
         codesys_cpu: device.monitor_info.codesys_cpu_percent,
         codesys_mem: device.monitor_info.codesys_memory_mb,
         uptime: device.monitor_info.uptime_seconds as i32,
@@ -1062,6 +1196,20 @@ fn device_to_ui(device: &Device) -> PLCDevice {
         disk_history_image,
         codesys_cpu_history_image,
         codesys_mem_history_image,
+    }
+}
+
+/// 安全获取 Mutex 锁（支持 poison 恢复）
+fn devices_lock_safe(devices: &Arc<Mutex<Vec<Device>>>) -> std::sync::MutexGuard<'_, Vec<Device>> {
+    lock_safe(devices)
+}
+
+/// 向历史数据双端队列追加值并保持最大长度（O(1) 弹出）
+#[inline]
+fn push_history(history: &mut std::collections::VecDeque<f32>, value: f32, max_points: usize) {
+    history.push_back(value);
+    if history.len() > max_points {
+        history.pop_front();
     }
 }
 

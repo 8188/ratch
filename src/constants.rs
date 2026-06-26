@@ -23,7 +23,7 @@ pub const DEFAULT_AUTO_REFRESH_INTERVAL_SECS: u64 = 5;
 pub const DEFAULT_HISTORY_MAX_POINTS: usize = 20;
 
 /// 默认远程路径
-pub const DEFAULT_REMOTE_PATH: &str = "/tmp/";
+pub const DEFAULT_REMOTE_PATH: &str = "/home/user/codesys/bin/app/PlcLogic/Application/";
 
 // ==================== 日志管理相关 ====================
 /// 日志轮转大小限制（字节）
@@ -75,6 +75,9 @@ pub const DEFAULT_ADMIN_PASSWORD: &str = "admin";
 // ==================== UI相关 ====================
 /// 日志筛选器显示所有设备的选项
 pub const LOG_FILTER_ALL_DEVICES: &str = "全部设备";
+
+/// 应用窗口标题（与 Slint UI 中保持一致）
+pub const APP_WINDOW_TITLE: &str = "PLC批量管理系统";
 
 // ==================== 监控数据 ====================
 /// 字节转换单位
