@@ -602,6 +602,69 @@ fn run_app() -> Result<(), slint::PlatformError> {
         });
     }
     
+    // 批量停止CODESYS
+    {
+        let ui_weak = ui.as_weak();
+        let devices = Arc::clone(&devices_shared);
+        let settings = Arc::clone(&settings_shared);
+        let logger_clone = logger.clone();
+        ui.global::<AppState>().on_batch_stop(move || {
+            let ui = ui_weak.unwrap();
+            let devices = lock_safe(&devices);
+            let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
+            
+            if selected.is_empty() {
+                return;
+            }
+            
+            ui.global::<AppState>().set_is_operating(true);
+            batch_executor::batch_stop(selected, logger_clone.clone());
+            reset_operating_flag_after_delay(ui.as_weak(), Arc::clone(&settings));
+        });
+    }
+    
+    // 批量启动CODESYS
+    {
+        let ui_weak = ui.as_weak();
+        let devices = Arc::clone(&devices_shared);
+        let settings = Arc::clone(&settings_shared);
+        let logger_clone = logger.clone();
+        ui.global::<AppState>().on_batch_start(move || {
+            let ui = ui_weak.unwrap();
+            let devices = lock_safe(&devices);
+            let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
+            
+            if selected.is_empty() {
+                return;
+            }
+            
+            ui.global::<AppState>().set_is_operating(true);
+            batch_executor::batch_start(selected, logger_clone.clone());
+            reset_operating_flag_after_delay(ui.as_weak(), Arc::clone(&settings));
+        });
+    }
+    
+    // 批量重启设备（reboot）
+    {
+        let ui_weak = ui.as_weak();
+        let devices = Arc::clone(&devices_shared);
+        let settings = Arc::clone(&settings_shared);
+        let logger_clone = logger.clone();
+        ui.global::<AppState>().on_batch_reboot(move || {
+            let ui = ui_weak.unwrap();
+            let devices = lock_safe(&devices);
+            let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
+            
+            if selected.is_empty() {
+                return;
+            }
+            
+            ui.global::<AppState>().set_is_operating(true);
+            batch_executor::batch_reboot(selected, logger_clone.clone());
+            reset_operating_flag_after_delay(ui.as_weak(), Arc::clone(&settings));
+        });
+    }
+    
     // 批量同步时间
     {
         let ui_weak = ui.as_weak();
@@ -672,6 +735,16 @@ fn run_app() -> Result<(), slint::PlatformError> {
             let remote_path = ui.global::<AppState>().get_remote_path().to_string();
             
             if selected.is_empty() || local_file.is_empty() {
+                return;
+            }
+            
+            // 检查是否是 Application.* 文件，若是则弹确认窗口
+            let filename = local_file.rsplit(['/', '\\']).next().unwrap_or("");
+            if filename.starts_with("Application") {
+                ui.global::<AppState>().set_confirm_title("上传Application文件".into());
+                ui.global::<AppState>().set_confirm_message("检测到上传文件为Application文件。若CODESYS正在运行，上传可能导致冲突。是否继续？".into());
+                ui.global::<AppState>().set_confirm_action_type("batch-upload-app".into());
+                ui.global::<AppState>().set_confirm_visible(true);
                 return;
             }
             
@@ -1092,6 +1165,44 @@ fn run_app() -> Result<(), slint::PlatformError> {
                     if !selected.is_empty() {
                         ui.global::<AppState>().set_is_operating(true);
                         batch_executor::batch_restart(selected, logger_clone.clone());
+                        reset_operating_flag_after_delay(ui.as_weak(), Arc::clone(&settings));
+                    }
+                }
+                "batch-stop" => {
+                    let devices = lock_safe(&devices);
+                    let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
+                    if !selected.is_empty() {
+                        ui.global::<AppState>().set_is_operating(true);
+                        batch_executor::batch_stop(selected, logger_clone.clone());
+                        reset_operating_flag_after_delay(ui.as_weak(), Arc::clone(&settings));
+                    }
+                }
+                "batch-start" => {
+                    let devices = lock_safe(&devices);
+                    let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
+                    if !selected.is_empty() {
+                        ui.global::<AppState>().set_is_operating(true);
+                        batch_executor::batch_start(selected, logger_clone.clone());
+                        reset_operating_flag_after_delay(ui.as_weak(), Arc::clone(&settings));
+                    }
+                }
+                "batch-reboot" => {
+                    let devices = lock_safe(&devices);
+                    let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
+                    if !selected.is_empty() {
+                        ui.global::<AppState>().set_is_operating(true);
+                        batch_executor::batch_reboot(selected, logger_clone.clone());
+                        reset_operating_flag_after_delay(ui.as_weak(), Arc::clone(&settings));
+                    }
+                }
+                "batch-upload-app" => {
+                    let devices = lock_safe(&devices);
+                    let selected: Vec<Device> = devices.iter().filter(|d| d.is_selected).cloned().collect();
+                    let local_file = ui.global::<AppState>().get_selected_file_path().to_string();
+                    let remote_path = ui.global::<AppState>().get_remote_path().to_string();
+                    if !selected.is_empty() && !local_file.is_empty() {
+                        ui.global::<AppState>().set_is_operating(true);
+                        batch_executor::batch_upload(selected, local_file, remote_path, logger_clone.clone());
                         reset_operating_flag_after_delay(ui.as_weak(), Arc::clone(&settings));
                     }
                 }

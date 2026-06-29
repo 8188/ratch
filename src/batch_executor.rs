@@ -50,24 +50,79 @@ where
     });
 }
 
+/// 检查远程 CODESYS 进程是否正在运行
+fn is_codesys_running(session: &ssh2::Session) -> bool {
+    match ssh_client::execute_command(session, "pgrep -x codesyscontrol") {
+        Ok(output) => !output.trim().is_empty(),
+        Err(_) => false,
+    }
+}
+
 /// 批量重启CODESYS（先停止，等待3秒，再启动）
 pub fn batch_restart(devices: Vec<Device>, logger: Logger) {
     batch_ssh_operation(devices, logger, |session, name, logger| {
         // Step 1: 停止 CODESYS
-        match ssh_client::stop_plc(session) {
-            Ok(_) => logger.info(name.to_string(), "重启".to_string(), "已停止CODESYS".to_string()),
-            Err(e) => {
-                logger.warning(name.to_string(), "重启".to_string(), format!("停止失败(可能未运行): {}", e));
+        if is_codesys_running(session) {
+            match ssh_client::stop_plc(session) {
+                Ok(_) => logger.info(name.to_string(), "重启".to_string(), "已停止CODESYS".to_string()),
+                Err(e) => {
+                    logger.warning(name.to_string(), "重启".to_string(), format!("停止失败: {}", e));
+                }
             }
+        } else {
+            logger.info(name.to_string(), "重启".to_string(), "CODESYS未运行，跳过停止".to_string());
         }
 
         // Step 2: 等待进程完全退出
         thread::sleep(Duration::from_secs(1));
 
         // Step 3: 启动 CODESYS
+        if is_codesys_running(session) {
+            logger.warning(name.to_string(), "重启".to_string(), "CODESYS已在运行，跳过启动".to_string());
+        } else {
+            match ssh_client::start_plc(session) {
+                Ok(output) => logger.success(name.to_string(), "重启".to_string(), format!("已启动: {}", output)),
+                Err(e) => logger.error(name.to_string(), "重启".to_string(), format!("启动失败: {}", e)),
+            }
+        }
+    });
+}
+
+/// 批量停止CODESYS
+pub fn batch_stop(devices: Vec<Device>, logger: Logger) {
+    batch_ssh_operation(devices, logger, |session, name, logger| {
+        if !is_codesys_running(session) {
+            logger.info(name.to_string(), "停止".to_string(), "CODESYS未在运行，跳过".to_string());
+            return;
+        }
+        match ssh_client::stop_plc(session) {
+            Ok(output) => logger.success(name.to_string(), "停止".to_string(), format!("已停止: {}", output)),
+            Err(e) => logger.warning(name.to_string(), "停止".to_string(), format!("停止失败: {}", e)),
+        }
+    });
+}
+
+/// 批量启动CODESYS
+pub fn batch_start(devices: Vec<Device>, logger: Logger) {
+    batch_ssh_operation(devices, logger, |session, name, logger| {
+        if is_codesys_running(session) {
+            logger.info(name.to_string(), "启动".to_string(), "CODESYS已在运行，跳过".to_string());
+            return;
+        }
         match ssh_client::start_plc(session) {
-            Ok(output) => logger.success(name.to_string(), "重启".to_string(), format!("已启动: {}", output)),
-            Err(e) => logger.error(name.to_string(), "重启".to_string(), format!("启动失败: {}", e)),
+            Ok(output) => logger.success(name.to_string(), "启动".to_string(), format!("已启动: {}", output)),
+            Err(e) => logger.error(name.to_string(), "启动".to_string(), format!("启动失败: {}", e)),
+        }
+    });
+}
+
+/// 批量重启设备（reboot）
+pub fn batch_reboot(devices: Vec<Device>, logger: Logger) {
+    batch_ssh_operation(devices, logger, |session, name, logger| {
+        // reboot 命令会立即断开 SSH，必须用 no_wait 避免读输出报错
+        match ssh_client::execute_command_no_wait(session, "reboot") {
+            Ok(_) => logger.warning(name.to_string(), "重启".to_string(), "已发送reboot命令".to_string()),
+            Err(e) => logger.error(name.to_string(), "重启".to_string(), format!("reboot失败: {}", e)),
         }
     });
 }

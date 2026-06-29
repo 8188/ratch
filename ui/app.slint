@@ -140,6 +140,9 @@ export global AppState {
     callback refresh-status();
 
     callback batch-restart();
+    callback batch-stop();
+    callback batch-start();
+    callback batch-reboot();
     callback batch-sync-time();
     callback select-file();
     callback batch-upload();
@@ -902,7 +905,7 @@ export component App inherits Window {
                             
                             // ══ 进程控制组 ══
                             Rectangle {
-                                height: 80px;
+                                height: 100px;
                                 background: #f8f9fa;
                                 border-radius: 6px;
                                 
@@ -920,16 +923,34 @@ export component App inherits Window {
                                     
                                     HorizontalLayout {
                                         spacing: 6px;
-                                        alignment: stretch;
                                         
                                         Button {
-                                            text: "批量重启CODESYS";
-                                            primary: true;
+                                            text: "批量停止CODESYS";
                                             enabled: !AppState.is-operating && AppState.has-selected-devices;
                                             clicked => {
-                                                AppState.show-confirm("批量重启CODESYS", "确认要对所选设备执行批量重启吗？将先停止再启动CODESYS服务。", "batch-restart");
+                                                AppState.show-confirm("批量停止CODESYS", "确认要停止所选设备的CODESYS服务吗？", "batch-stop");
                                             }
                                         }
+                                        
+                                        Button {
+                                            text: "批量启动CODESYS";
+                                            enabled: !AppState.is-operating && AppState.has-selected-devices;
+                                            clicked => {
+                                                AppState.show-confirm("批量启动CODESYS", "确认要启动所选设备的CODESYS服务吗？", "batch-start");
+                                            }
+                                        }
+                                        
+                                        Button {
+                                            text: "批量REBOOT";
+                                            enabled: !AppState.is-operating && AppState.has-selected-devices;
+                                            clicked => {
+                                                AppState.show-confirm("批量重启设备", "确认要重启所选设备吗？设备将完全重启。", "batch-reboot");
+                                            }
+                                        }
+                                    }
+                                    
+                                    HorizontalLayout {
+                                        spacing: 6px;
                                         
                                         Button {
                                             text: "批量同步时间";
@@ -1019,7 +1040,6 @@ export component App inherits Window {
                                     
                                     HorizontalLayout {
                                         spacing: 6px;
-                                        alignment: start;
                                         Text { text: "模板:"; width: 36px; vertical-alignment: center; font-size: 12px; color: #666; }
                                         template-combo := ComboBox {
                                             width: 130px;
@@ -1479,14 +1499,14 @@ export component App inherits Window {
                 }
             }
         }
+    }
 
-        // 确认弹窗（全局覆盖层）
-        ConfirmDialog {
-            dialog-visible: AppState.confirm-visible;
-            dialog-title: AppState.confirm-title;
-            dialog-message: AppState.confirm-message;
-            confirmed => { AppState.confirm-action(); }
-            cancelled => { AppState.cancel-confirm(); }
-        }
+    // 确认弹窗（Window 根级覆盖层，确保显示在 VerticalBox 之上）
+    ConfirmDialog {
+        dialog-visible: AppState.confirm-visible;
+        dialog-title: AppState.confirm-title;
+        dialog-message: AppState.confirm-message;
+        confirmed => { AppState.confirm-action(); }
+        cancelled => { AppState.cancel-confirm(); }
     }
 }
